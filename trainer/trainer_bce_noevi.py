@@ -7,10 +7,10 @@ import wandb  # ✅ wandb 추가
 os.environ.pop("BOOST_ROOT", None)
 
 sys.path.insert(0, "/home/kimseungjun/task/PointTransformer/Pointcept")
-sys.path.insert(0, "/home/kimseungjun/task/PointTransformer/MPT_cross_attention")
+sys.path.insert(0, "/home/kimseungjun/task/PointTransformer/MPT_cross_attention_0119")
 
 
-from model_utils.data_loader_suctionnet import PT_data_loader, unified_collate_fn
+from model_utils.data_loader_suctionnet import PT_dataset, unified_collate_fn
 from models.PT3_model import PointTransformerV3
 from models.My_model import PTCrossATT
 from functools import partial
@@ -27,6 +27,7 @@ from pointcept.datasets import build_dataset, point_collate_fn, collate_fn
 device = torch.device("cuda:0")
 import time
 
+import logging
 os.environ["OMP_NUM_THREADS"] = "1"
 os.environ["MKL_NUM_THREADS"] = "1"
 os.environ["CV_NUM_THREADS"] = "1"
@@ -40,10 +41,10 @@ def inplace_relu(m):
         m.inplace=True
 
 class Config:
-    data_dir: str = '/home/kimseungjun/datasets/graspnet_data/suctionnet'
+    data_dir: str = '/home/kimseungjun/task/PointTransformer/dataset/suctionnet'
     label_key: str = "label"
     val_ratio: float = 0.2
-    batch_size: int = 64
+    batch_size: int = 4
     hidden: int = 64
     epochs: int = 30
     lr: float = 1e-4
@@ -133,14 +134,9 @@ def kl_beta_to_uniform(alpha_beta, eps=1e-8):
     logB_alpha_beta = torch.lgamma(alpha) + torch.lgamma(beta) - torch.lgamma(alpha0)
     logB_alpha_beta = logB_alpha_beta.squeeze(1) # (B,)
 
-    # log B(uniform) = log B(1, 1) = log( (Gamma(1)Gamma(1)) / Gamma(2) ) = log(1/1) = 0
-    logB_uniform = 0.0
-
     # 2. 다이감마 함수 (Digamma function, ψ)를 사용한 KL 발산 계산
     # KL = logB(1) - logB(alpha, beta) + Σ (α_k - 1)(ψ(α_k) - ψ(α0))
-    
-    # 두 항으로 나눠서 계산
-    
+
     # 첫 번째 항: logB(1) - logB(alpha, beta)
     kl_part1 = -logB_alpha_beta # (B,)
 
@@ -190,18 +186,90 @@ def evidential_loss(alpha, beta, y, lam=0.2,eps=1e-8):
     return batch_loss.mean()
 
 
+def weighted_mse_loss(pred, target, weight_val=2.0):
+    # 2. 그 상태에서 MSE 계산
+    raw_loss = (pred - target) ** 2
+    # 3. 가중치 적
+    weights = torch.where(target > 0.001, weight_val, 1.0)
+    return (raw_loss * weights).mean()
 
-def train_loop():
-    data_path = '/home/kimseungjun/datasets/graspnet_data/suctionnet'
+class FocalLoss(nn.Module):
+    def __init__(self, alpha=0.25, gamma=2.0, logits=True, reduce=True):
+        super(FocalLoss, self).__init__()
+        self.alpha = alpha
+        self.gamma = gamma
+        self.logits = logits
+        self.reduce = reduce
+        self.bce = nn.BCEWithLogitsLoss(reduction='none')
+
+    def forward(self, inputs, targets):
+        if self.logits:
+            BCE_loss = self.bce(inputs, targets)
+        else:
+            BCE_loss = F.binary_cross_entropy(inputs, targets, reduction='none')
+            
+        pt = torch.exp(-BCE_loss)
+        F_loss = self.alpha * (1-pt)**self.gamma * BCE_loss
+
+        if self.reduce:
+            return torch.mean(F_loss)
+        else:
+            return F_loss
+
+class AleatoricLoss(nn.Module):
+
+    def __init__(self, is_log_sigma, res_loss='l2', nb_samples=10):
+        super().__init__()
+        self.is_log_sigma = is_log_sigma
+        self.nb_samples = nb_samples
+        self.ignore_index=255
+        self.res_loss = res_loss
+
+    def forward(self, logits, sigma, target):
+        if logits.dim() > target.dim():
+            logits = logits.squeeze(-1)
+        if sigma.dim() > target.dim():
+            sigma = sigma.squeeze(-1)
+        
+        # if self.is_log_sigma:
+        #     distribution = d.Normal(logits, torch.exp(sigma))
+        # else:
+        #     distribution = d.Normal(logits, sigma + 1e-7)
+
+        # # x_hat = distribution.rsample((self.nb_samples,))
+
+        # # mc_expectation = F.softmax(x_hat, dim=2).mean(dim=0)
+        # # log_probs = (mc_expectation + 1e-7).log()
+        # # loss = F.nll_loss(log_probs, target, ignore_index=self.ignore_index)
+        # x_hat = distribution.rsample((self.nb_samples,))
+
+        # mc_expectation = x_hat.squeeze(-1).mean(dim=0)
+        # log_probs = mc_expectation + 1e-7
+        # loss = F.smooth_l1_loss(log_probs, target)
+        if self.res_loss == 'l2':
+            loss1 = torch.mul(torch.exp(-sigma), F.mse_loss(logits, target, reduction='none'))
+        elif self.res_loss == 'l1':
+            loss1 = torch.mul(torch.exp(-sigma), F.l1_loss(logits, target, reduction='none'))
+        else:
+            raise Exception("Invalid residual loss")
+        loss2 = sigma
+        loss = (0.5 * (loss1 + loss2)).mean()
+        return loss
+
+
+
+def train_loop(log):
+    logger = log
+    data_path = '/home/kimseungjun/task/PointTransformer/dataset/suctionnet'
     batch_size = CFG.batch_size
     max_iter = 64000
     lr = 0.001
-    max_epoch = 30
+    max_epoch = CFG.epochs
     label_threshold = 0.4
     best_val_loss = float('inf')  # 최소 Loss 추적용 (무한대로 초기화)
 
-    train_data=PT_data_loader(data_path,camera='realsense', use_color=True)
-    valid_data=PT_data_loader(data_path,split='test_seen',camera='realsense', use_color=True)
+    train_data=PT_dataset(data_path,camera='realsense', use_color=False,log = logger)
+    valid_data=PT_dataset(data_path,split='test_seen',camera='realsense', use_color=False,log=logger)
     train_data_loader = torch.utils.data.DataLoader(
             train_data,
             batch_size=batch_size,
@@ -233,6 +301,9 @@ def train_loop():
     criterion_score = nn.MSELoss()        # 점수용 (Regression)
     #criterion_score = nn.L1Loss()
     criterion_coll = nn.BCEWithLogitsLoss() # 충돌용 (Binary Classification)
+    criterion_score = FocalLoss(gamma=2.0, alpha=0.5) # alpha는 데이터 비율 보고 조정 (0.5는 중립)
+    aleatoric_criterion = AleatoricLoss(is_log_sigma=False, res_loss='l1', nb_samples=10)
+
 
     set_seed(CFG.seed)
     os.makedirs(CFG.save_dir, exist_ok=True)
@@ -267,13 +338,18 @@ def train_loop():
     global_step = 0
     for e in range(max_epoch):
         My_suction_model.train()
-# 에폭별 통계 저장용 리스트
+        # 에폭별 통계 저장용 리스트
         epoch_total_loss = []
         epoch_score_loss = []
         epoch_coll_loss  = []
         epoch_coll_acc   = []
         epoch_score_auc = []
-        epoch_score_ap   = []  # [추가] AP 저장용 리스트
+        epoch_score_ap_20   = []  # [추가] AP 저장용 리스트
+        epoch_score_ap_40   = []
+        epoch_score_ap_60   = []
+        epoch_score_ap_80   = []
+        k = 50
+
         for i, (batch) in enumerate(train_data_loader):
             
             batch = to_device(batch, device)
@@ -291,81 +367,101 @@ def train_loop():
             #label_coll  = label['collision'].float().cuda()     # (B, N)
             label_score = seal_label_score * wrench_label_score
             
-            pred_score_logit  = My_suction_model(inputs,pick_feature) # 출력 형태: (B, 2)
+            pred_score_logit,pred_sigma_logit  = My_suction_model(inputs,pick_feature) # 출력 형태: (B, 2)
+            loss_score = aleatoric_criterion(pred_score_logit, pred_sigma_logit, label_score)
 
-            loss_score = criterion_score(pred_score_logit.squeeze(-1), label_score)
-            
-            # (2) Collision Loss (BCE)
-            # BCEWithLogitsLoss는 내부에서 Sigmoid를 처리하므로 Logit 그대로 넣음
-            #loss_collision = criterion_coll(pred_coll_logit.squeeze(-1), label_coll)
+            #loss_score = weighted_mse_loss(pred_score_logit.squeeze(-1), label_score, weight_val=2.0)
 
             total_loss = (1.0 * loss_score) #+ (1.0 * loss_collision)
             total_loss.backward()
-            #pred_coll_prob = torch.sigmoid(pred_coll_logit.squeeze(-1))
-            # 확률 0.5 이상이면 충돌(1), 아니면 안전(0)으로 판단
-            #pred_coll_binary = (pred_coll_prob > 0.5).float()
-            
-            # 맞은 개수 / 전체 개수
-            #correct_mask = (pred_coll_binary == label_coll)
-            #acc_coll = correct_mask.float().mean().item()
 
             # (3) Score AUC 계산
-            # 정답(label_score)이 실수값이므로, 0.5 기준으로 0/1로 변환해야 AUC 계산 가능
-            #np_pred_score = pred_score_logit.detach().cpu().numpy().flatten()
-            np_label_score = label_score.detach().cpu().numpy().flatten()
-            np_pred_score  = torch.sigmoid(pred_score_logit).detach().cpu().numpy().flatten()
-            np_label_score_binary = (np_label_score > label_threshold).astype(int)
+            scores_flat = pred_score_logit.squeeze(-1)
+            
+            uncertainty = pred_sigma_logit 
 
-            try:
-            # 정답(0/1) vs 예측값(0~1 확률) 비교
-                auc_score = roc_auc_score(np_label_score_binary, np_pred_score)
-                ap_score = average_precision_score(np_label_score_binary, np_pred_score)
-            except ValueError:
-                auc_score = 0.5
-                ap_score = 0.0
+            # (3) Min-Max Normalization (배치별로 각각 수행!)
+            # 중요: dim=1 (점들 사이에서) 비교해야 합니다.
+            unc_min = uncertainty.min(dim=1, keepdim=True)[0] # (8, 1, 1)
+            unc_max = uncertainty.max(dim=1, keepdim=True)[0] # (8, 1, 1)
+            # min-max normalization
+            uncertainty_norm = (uncertainty - unc_min) / (unc_max - unc_min + 1e-6)
+
+            uncertainty_flat  = uncertainty_norm.squeeze(-1)
+            topk_scores, topk_indices = torch.topk(scores_flat*(1-uncertainty_flat), k=k, dim=1, largest=True, sorted=True)
+            topk_labels = torch.gather(label_score, dim=1, index=topk_indices)
+
+            num_success_20 = (topk_labels >= 0.2).float().sum(dim=1) # (B, )
+            precision_at_k_20 = (num_success_20 / k).mean().item()
+
+            num_success_40 = (topk_labels >= 0.4).float().sum(dim=1) # (B, )
+            precision_at_k_40 = (num_success_40 / k).mean().item()
+
+            num_success_60 = (topk_labels >= 0.6).float().sum(dim=1) # (B, )
+            precision_at_k_60 = (num_success_60 / k).mean().item()
+
+            num_success_80 = (topk_labels >= 0.8).float().sum(dim=1) # (B, )
+            precision_at_k_80 = (num_success_80 / k).mean().item()
 
             epoch_total_loss.append(total_loss.item())
             epoch_score_loss.append(loss_score.item())
             # epoch_coll_loss.append(loss_collision.item())
             # epoch_coll_acc.append(acc_coll)
-            epoch_score_auc.append(auc_score) # 리스트 선언 필요
-            epoch_score_ap.append(ap_score)    # [추가] 리스트에 추가
-            
+            #epoch_score_auc.append(auc_score) # 리스트 선언 필요
+            epoch_score_ap_20.append(precision_at_k_20)    # [추가] 리스트에 추가
+            epoch_score_ap_40.append(precision_at_k_40)
+            epoch_score_ap_60.append(precision_at_k_60)
+            epoch_score_ap_80.append(precision_at_k_80)
+
             #loss.backward()
             optimizer.step()
             stt = (e+1) * len(train_data_loader)
 
-            if count % 10 == 0:
+            if count % 100 == 0:
                 times = time_stamp() # (함수 정의되어 있다고 가정)
                 print(f"[{times}] Epoch: {e} | Iter: {iter_range}")
                 print(f"  Total Loss: {total_loss.item():.4f}")
                 print(f"  - Score Loss: {loss_score.item():.4f}")
                 #print(f"  - Coll Loss : {loss_collision.item():.4f}")
                 #print(f"  Collision Acc: {acc_coll * 100:.2f}%")
-                print(f"  Current AP: {ap_score:.4f} | Current AUC: {auc_score:.4f}")
-                print(f"Epoch {e+1} | AP: {np.mean(epoch_score_ap):.4f} | AUC: {np.mean(epoch_score_auc):.4f}")
+                print(f"  Current AP 0.2: {precision_at_k_20:.4f}")
+                print(f"  Current AP 0.4: {precision_at_k_40:.4f}")
+                print(f"  Current AP 0.6: {precision_at_k_60:.4f}")
+                print(f"  Current AP 0.8: {precision_at_k_80:.4f}")
+                print(f"Epoch {e+1} | AP 0.2: {np.mean(epoch_score_ap_20):.4f}")
+                print(f"Epoch {e+1} | AP 0.4: {np.mean(epoch_score_ap_40):.4f}")
+                print(f"Epoch {e+1} | AP 0.6: {np.mean(epoch_score_ap_60):.4f}")
+                print(f"Epoch {e+1} | AP 0.8: {np.mean(epoch_score_ap_80):.4f}")
                 print("-" * 30)
                             
             count+=1
             global_step = 0
         
+        train_ap_20 = np.mean(epoch_score_ap_20)
+        train_ap_40 = np.mean(epoch_score_ap_40)
+        train_ap_60 = np.mean(epoch_score_ap_60)
+        train_ap_80 = np.mean(epoch_score_ap_80)
+
         wandb.log({
             "epoch": e,
             "train/total_loss": np.mean(epoch_total_loss),
-            "train/score_loss": np.mean(epoch_score_loss),     # Score는 MSE가 얼마나 주는지 봄
-            "train/coll_loss":  np.mean(epoch_coll_loss),
-            "train/coll_acc":   np.mean(epoch_coll_acc),       # 충돌 예측 정확도
-            "lr": optimizer.param_groups[0]['lr']
+            "train/score_loss": np.mean(epoch_score_loss),
+            "train/AP@0.2": train_ap_20,
+            "train/AP@0.4": train_ap_40,
+            "train/AP@0.6": train_ap_60,
+            "train/AP@0.8": train_ap_80,
+            "lr": optimizer.param_groups[0]['lr'],
         }, step=e)
-
 
         val_correct = 0
         val_epoch_total_loss = []
         val_epoch_score_loss = []
         val_epoch_coll_loss  = []
-        val_epoch_coll_acc   = []
-        val_epoch_score_auc  = []
-        val_epoch_score_ap   = []  # [추가] AP 저장용 리스트
+
+        val_epoch_score_ap_20   = []  # [추가] AP 저장용 리스트
+        val_epoch_score_ap_40   = []
+        val_epoch_score_ap_60   = []
+        val_epoch_score_ap_80   = []
 
         with torch.no_grad():
             My_suction_model.eval()
@@ -377,80 +473,81 @@ def train_loop():
                 #1,512,6
                 val_inputs = batch
                 # 라벨 GPU 이동 및 차원 맞추기
-                #val_label_score = val_label['score'].float().cuda()         # (B, N)
-                #val_label_coll  = val_label['collision'].float().cuda()     # (B, N)
                 val_seal_label_score = val_label['seal_score'].float().cuda()         # (B, N)
                 val_wrench_label_score = val_label['wrench_score'].float().cuda()
                 #label_coll  = label['collision'].float().cuda()     # (B, N)
                 val_label_score = val_seal_label_score * val_wrench_label_score
 
-                val_pred_score_logit = My_suction_model(val_inputs,val_pick_feature) # 출력 형태: (B, 2)
-                # (1) Score Loss (MSE)
-                # Sigmoid를 통과시켜 0~1로 맞춘 뒤 MSE 계산 (혹은 Logit 자체로 계산)
-                #val_pred_score = torch.sigmoid(val_pred_score_logit) 
-                val_loss_score = criterion_score(val_pred_score_logit.squeeze(-1), val_label_score)
-                
-                # (2) Collision Loss (BCE)
-                # BCEWithLogitsLoss는 내부에서 Sigmoid를 처리하므로 Logit 그대로 넣음
-                #val_loss_collision = criterion_coll(val_pred_coll_logit.squeeze(-1), val_label_coll)
+                val_pred_score_logit,val_pred_sigma_logit = My_suction_model(val_inputs,val_pick_feature) # 출력 형태: (B, 2)
+                val_loss_score = aleatoric_criterion(val_pred_score_logit, val_pred_sigma_logit, val_label_score)
+
+                #val_loss_score = weighted_mse_loss(val_pred_score_logit.squeeze(-1), val_label_score, weight_val=2.0)
 
                 val_total_loss = (1.0 * val_loss_score) #+ (1.0 * val_loss_collision)
-                
-                #val_pred_coll_prob = torch.sigmoid(val_pred_coll_logit.squeeze(-1))
-                # 확률 0.5 이상이면 충돌(1), 아니면 안전(0)으로 판단
-                #val_pred_coll_binary = (val_pred_coll_prob > 0.5).float()
-                
-                # 맞은 개수 / 전체 개수
-                #val_correct_mask = (val_pred_coll_binary == val_label_coll)
-                #val_acc_coll = val_correct_mask.float().mean().item()
 
-                # (3) Score AUC 계산
-                # 정답(label_score)이 실수값이므로, 0.5 기준으로 0/1로 변환해야 AUC 계산 가능
-                #val_np_pred_score = val_pred_score_logit.detach().cpu().numpy().flatten()
-                val_np_label_score = val_label_score.detach().cpu().numpy().flatten()
-                val_np_pred_score  = torch.sigmoid(val_pred_score_logit).detach().cpu().numpy().flatten()
-                val_np_label_score_binary = (val_np_label_score > label_threshold).astype(int)
+                                # (3) Score AUC 계산
+                val_scores_flat = val_pred_score_logit.squeeze(-1)
+                val_uncertainty = val_pred_sigma_logit 
 
-                try:
-                # 정답(0/1) vs 예측값(0~1 확률) 비교
-                    val_auc_score = roc_auc_score(val_np_label_score_binary, val_np_pred_score)
-                    val_ap_score = average_precision_score(val_np_label_score_binary, val_np_pred_score)
+                # (3) Min-Max Normalization (배치별로 각각 수행!)
+                # 중요: dim=1 (점들 사이에서) 비교해야 합니다.
+                val_unc_min = val_uncertainty.min(dim=1, keepdim=True)[0] # (8, 1, 1)
+                val_unc_max = val_uncertainty.max(dim=1, keepdim=True)[0] # (8, 1, 1)
+                # min-max normalization
+                val_uncertainty_norm = (val_uncertainty - val_unc_min) / (val_unc_max - val_unc_min + 1e-6)
 
-                except ValueError:
-                    val_auc_score = 0.5
-                    val_ap_score = 0.0
+                val_uncertainty_flat  = val_uncertainty_norm.squeeze(-1)
+
+                val_topk_scores, val_topk_indices = torch.topk(val_scores_flat*(1-val_uncertainty_flat), k=k, dim=1, largest=True, sorted=True)
+                val_topk_labels = torch.gather(val_label_score, dim=1, index=val_topk_indices)
+
+                val_num_success_20 = (val_topk_labels >= 0.2).float().sum(dim=1) # (B, )
+                val_precision_at_k_20 = (val_num_success_20 / k).mean().item()
+
+                val_num_success_40 = (val_topk_labels >= 0.4).float().sum(dim=1) # (B, )
+                val_precision_at_k_40 = (val_num_success_40 / k).mean().item()
+
+                val_num_success_60 = (val_topk_labels >= 0.6).float().sum(dim=1) # (B, )
+                val_precision_at_k_60 = (val_num_success_60 / k).mean().item()
+
+                val_num_success_80 = (val_topk_labels >= 0.8).float().sum(dim=1) # (B, )
+                val_precision_at_k_80 = (val_num_success_80 / k).mean().item()
+
+                # epoch_coll_acc.append(acc_coll)
+                #epoch_score_auc.append(auc_score) # 리스트 선언 필요
+                val_epoch_score_ap_20.append(val_precision_at_k_20)    # [추가] 리스트에 추가
+                val_epoch_score_ap_40.append(val_precision_at_k_40)
+                val_epoch_score_ap_60.append(val_precision_at_k_60)
+                val_epoch_score_ap_80.append(val_precision_at_k_80)
 
 
                 # 5. 리스트에 저장
                 val_epoch_total_loss.append(val_total_loss.item())
                 val_epoch_score_loss.append(val_loss_score.item())
-                #val_epoch_coll_loss.append(val_loss_collision.item())
-                #val_epoch_coll_acc.append(val_acc_coll)
-                val_epoch_score_auc.append(val_auc_score)
-                val_epoch_score_ap.append(val_ap_score)    # [추가] 리스트에 추가
 
             mean_val_loss = np.mean(val_epoch_total_loss)
-            mean_val_acc  = np.mean(val_epoch_coll_acc)
-            mean_val_score_auc = np.mean(val_epoch_score_auc)
-            mean_val_score_ap = np.mean(val_epoch_score_ap)
-
+            val_ap_20 = np.mean(val_epoch_score_ap_20)
+            val_ap_40 = np.mean(val_epoch_score_ap_40)
+            val_ap_60 = np.mean(val_epoch_score_ap_60)
+            val_ap_80 = np.mean(val_epoch_score_ap_80)
 
             wandb.log({
                 "val/loss": mean_val_loss,
                 "val/score_loss": np.mean(val_epoch_score_loss),
-                #"val/coll_loss": np.mean(val_epoch_coll_loss),
-                #"val/coll_acc":  mean_val_acc,
-                "val/score_ap": mean_val_score_ap,
-                "val/score_auc": mean_val_score_auc,
+                "val/AP@0.2": val_ap_20,
+                "val/AP@0.4": val_ap_40,
+                "val/AP@0.6": val_ap_60,
+                "val/AP@0.8": val_ap_80,
                 "epoch": e,
             }, step=e)
 
             times = time_stamp()
             print(f"[{times}] Validation Epoch: {e}")
-            print(f"  Val Loss      : {mean_val_loss:.4f}")
-            print(f"  Val Coll Acc  : {mean_val_acc * 100:.2f}%")
-            print(f"  Val Score AUC : {mean_val_score_auc:.4f}")
-            print(f"  Val Score AP : {mean_val_score_ap:.4f}")
+            print(f"  Total val Loss: {np.mean(val_epoch_score_loss)}")
+            print(f"  AP@0.2: {val_ap_20:.4f}")
+            print(f"  AP@0.4: {val_ap_40:.4f}")
+            print(f"  AP@0.6: {val_ap_60:.4f}")
+            print(f"  AP@0.8: {val_ap_80:.4f}")
             print("*" * 60)
         
         checkpoint = {
@@ -458,8 +555,6 @@ def train_loop():
             'model_state_dict': My_suction_model.state_dict(),
             'optimizer_state_dict': optimizer.state_dict(),
             'val_loss': mean_val_loss,
-            'val_ap': mean_val_score_ap,
-            'val_auc': mean_val_score_auc,
         }
 
         # 1. 최신 모델 저장 (언제든 이어 학습할 수 있도록)
@@ -483,4 +578,17 @@ def train_loop():
 
     
 if __name__ == "__main__":
-    train_loop()
+    log_file_path = '/home/kimseungjun/task/PointTransformer/MPT_cross_attention_0119/log'
+
+    log_filename = os.path.join(log_file_path,f"planning.log")
+    logging.basicConfig(
+        level=logging.INFO,
+        format="[%(asctime)s][%(levelname)s] %(message)s",
+        handlers=[
+            logging.FileHandler(log_filename, mode='w'),
+            #logging.StreamHandler()
+        ]
+    )
+    logging.getLogger().handlers[0].flush()
+    logging.info("✅ 로그가 정상적으로 기록됩니다.")
+    train_loop(log = logging)

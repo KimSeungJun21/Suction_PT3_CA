@@ -9,12 +9,26 @@ import numpy as np
 import torch
 import copy
 from collections.abc import Sequence, Mapping
+import numba
+from memory_profiler import profile
 
+
+class CenterShiftGrid(object):
+    """
+    Grid Coordinate의 최소값을 빼서 (0,0,0) 근처로 당겨주는 클래스.
+    Octree Depth 에러를 방지하기 위해 필수적입니다.
+    """
+    #@profile
+    def __call__(self, data_dict):
+        if "grid_coord" in data_dict:
+            # grid_coord는 정수이므로 min을 빼서 0으로 맞춤
+            data_dict["grid_coord"] -= data_dict["grid_coord"].min(axis=0)
+        return data_dict
 
 class CenterShift(object):
     def __init__(self, apply_z=True):
         self.apply_z = apply_z
-
+    #@profile
     def __call__(self, data_dict):
         if "coord" in data_dict.keys():
             x_min, y_min, z_min = data_dict["coord"].min(axis=0)
@@ -27,12 +41,14 @@ class CenterShift(object):
         return data_dict,shift
 
 class NormalizeColor(object):
+    #@profile
     def __call__(self, data_dict):
         if "color" in data_dict.keys():
             data_dict["color"] = data_dict["color"] / 127.5 - 1
         return data_dict
 
 class ToTensor(object):
+    #@profile
     def __call__(self, data):
         if isinstance(data, torch.Tensor):
             return data
@@ -68,7 +84,7 @@ class Collect(object):
         self.keys = keys
         self.offset_keys = offset_keys_dict
         self.kwargs = kwargs
-
+    #@profile
     def __call__(self, data_dict):
         data = dict()
         if isinstance(self.keys, str):
@@ -107,7 +123,7 @@ class GridSample(object):
         self.return_min_coord = return_min_coord
         self.return_displacement = return_displacement
         self.project_displacement = project_displacement
-
+    #@profile
     def __call__(self, data_dict):
         assert "coord" in data_dict.keys()
         scaled_coord = data_dict["coord"] / np.array(self.grid_size)
@@ -230,7 +246,7 @@ class SphereCrop(object):
         self.sample_rate = sample_rate
         assert mode in ["random", "center", "all"]
         self.mode = mode
-
+    #@profile
     def __call__(self, data_dict):
         point_max = (
             int(self.sample_rate * data_dict["coord"].shape[0])
@@ -325,7 +341,7 @@ class SphereCrop(object):
 
 class CameraInfo():
     """ Camera intrisics for point cloud creation. """
-
+    #@profile
     def __init__(self, width, height, fx, fy, cx, cy, scale):
         self.width = width
         self.height = height
@@ -336,6 +352,7 @@ class CameraInfo():
         self.scale = scale
 
 
+#@profile
 def create_point_cloud_from_depth_image(depth, camera, organized=True):
     """ Generate point cloud using depth image only.
 
@@ -363,6 +380,9 @@ def create_point_cloud_from_depth_image(depth, camera, organized=True):
         cloud = cloud.reshape([-1, 3])
     return cloud
 
+
+
+#@profile
 def transform_point_cloud(cloud, transform, format='4x4'):
     """ Transform points to new coordinates with transformation matrix.
 
@@ -391,8 +411,47 @@ def transform_point_cloud(cloud, transform, format='4x4'):
         cloud_transformed = cloud_transformed[:, :3]
     return cloud_transformed
 
-def get_workspace_mask(cloud, seg, trans=None, organized=True, outlier=0):
+# def get_workspace_mask(cloud, seg, trans=None, organized=True, outlier=0):
+#     """ Keep points in workspace as input.
+
+#         Input:
+#             cloud: [np.ndarray, (H,W,3), np.float32]
+#                 scene point cloud
+#             seg: [np.ndarray, (H,W,), np.uint8]
+#                 segmantation label of scene points
+#             trans: [np.ndarray, (4,4), np.float32]
+#                 transformation matrix for scene points, default: None.
+#             organized: [bool]
+#                 whether to keep the cloud in image shape (H,W,3)
+#             outlier: [float]
+#                 if the distance between a point and workspace is greater than outlier, the point will be removed
+                
+#         Output:
+#             workspace_mask: [np.ndarray, (H,W)/(H*W,), np.bool]
+#                 mask to indicate whether scene points are in workspace
+#     """
+#     if organized:
+#         h, w, _ = cloud.shape
+#         cloud = cloud.reshape([h * w, 3])
+#         seg = seg.reshape(h * w)
+#     if trans is not None:
+#         cloud = transform_point_cloud(cloud, trans)
+#     foreground = cloud[seg > 0]
+#     xmin, ymin, zmin = foreground.min(axis=0)
+#     xmax, ymax, zmax = foreground.max(axis=0)
+#     mask_x = ((cloud[:, 0] > xmin - outlier) & (cloud[:, 0] < xmax + outlier))
+#     mask_y = ((cloud[:, 1] > ymin - outlier) & (cloud[:, 1] < ymax + outlier))
+#     mask_z = ((cloud[:, 2] > zmin - outlier) & (cloud[:, 2] < zmax + outlier))
+#     workspace_mask = (mask_x & mask_y & mask_z)
+#     if organized:
+#         workspace_mask = workspace_mask.reshape([h, w])
+
+#     return workspace_mask
+
+#@profile
+def get_workspace_mask(cloud, seg, trans=None, outlier=0):
     """ Keep points in workspace as input.
+        Workspace here refers to the space with objects.
 
         Input:
             cloud: [np.ndarray, (H,W,3), np.float32]
@@ -405,17 +464,16 @@ def get_workspace_mask(cloud, seg, trans=None, organized=True, outlier=0):
                 whether to keep the cloud in image shape (H,W,3)
             outlier: [float]
                 if the distance between a point and workspace is greater than outlier, the point will be removed
-                
+
         Output:
             workspace_mask: [np.ndarray, (H,W)/(H*W,), np.bool]
                 mask to indicate whether scene points are in workspace
     """
-    if organized:
-        h, w, _ = cloud.shape
-        cloud = cloud.reshape([h * w, 3])
-        seg = seg.reshape(h * w)
+    h, w, _ = cloud.shape
+    cloud = cloud.reshape([h * w, 3])
+    seg = seg.reshape(h * w)
     if trans is not None:
-        cloud = transform_point_cloud(cloud, trans)
+        cloud = transform_point_cloud_4x4_njit(cloud, trans)
     foreground = cloud[seg > 0]
     xmin, ymin, zmin = foreground.min(axis=0)
     xmax, ymax, zmax = foreground.max(axis=0)
@@ -423,7 +481,116 @@ def get_workspace_mask(cloud, seg, trans=None, organized=True, outlier=0):
     mask_y = ((cloud[:, 1] > ymin - outlier) & (cloud[:, 1] < ymax + outlier))
     mask_z = ((cloud[:, 2] > zmin - outlier) & (cloud[:, 2] < zmax + outlier))
     workspace_mask = (mask_x & mask_y & mask_z)
-    if organized:
-        workspace_mask = workspace_mask.reshape([h, w])
+    workspace_mask = workspace_mask.reshape([h, w])
 
     return workspace_mask
+
+
+import open3d as o3d
+import numpy as np
+import copy
+
+def visualize_masked_cloud(
+    cloud,
+    mask,
+    color=[1.0, 0.0, 0.0],
+    title="Masked Cloud",
+    base_cloud=None,
+    base_color=[0.6, 0.6, 0.6]
+):
+    """
+    cloud: (N,3)
+    mask:  (N,) bool
+    """
+
+    geoms = []
+
+    if base_cloud is not None:
+        base_pcd = o3d.geometry.PointCloud()
+        base_pcd.points = o3d.utility.Vector3dVector(base_cloud.astype(np.float64))
+        base_pcd.paint_uniform_color(base_color)
+        geoms.append(base_pcd)
+
+    masked_pcd = o3d.geometry.PointCloud()
+    masked_pcd.points = o3d.utility.Vector3dVector(
+        cloud[mask].astype(np.float64)
+    )
+    masked_pcd.paint_uniform_color(color)
+
+    geoms.append(masked_pcd)
+
+    coord = o3d.geometry.TriangleMesh.create_coordinate_frame(size=0.1)
+    geoms.append(coord)
+
+    o3d.visualization.draw_geometries(geoms, window_name=title)
+
+def get_target_surrounding_mask(cloud, seg, obj_id ,trans=None, outlier=0, debug=False):
+    """ Keep points in workspace as input.
+        Workspace here refers to the space with objects.
+
+        Input:
+            cloud: [np.ndarray, (H,W,3), np.float32]
+                scene point cloud
+            seg: [np.ndarray, (H,W,), np.uint8]
+                segmantation label of scene points
+            trans: [np.ndarray, (4,4), np.float32]
+                transformation matrix for scene points, default: None.
+            organized: [bool]
+                whether to keep the cloud in image shape (H,W,3)
+            outlier: [float]
+                if the distance between a point and workspace is greater than outlier, the point will be removed
+
+        Output:
+            workspace_mask: [np.ndarray, (H,W)/(H*W,), np.bool]
+                mask to indicate whether scene points are in workspace
+    """
+    h, w, _ = cloud.shape
+    cloud = cloud.reshape([h * w, 3])
+    seg = seg.reshape(h * w)
+    if trans is not None:
+        cloud = transform_point_cloud_4x4_njit(cloud, trans)
+    foreground = cloud[seg == obj_id]
+    center = foreground.mean(axis=0)
+    dist = np.linalg.norm(foreground - center, axis=1)
+
+    r = np.percentile(dist, 97)  # 상위 5% 제거
+    foreground_filtered = foreground[dist < r]
+    if foreground_filtered.shape[0] > 0:
+            foreground = foreground_filtered
+    else:
+        # 필터링했더니 다 사라지면, 그냥 원본(foreground)을 씀
+        pass
+
+    xmin, ymin, zmin = foreground.min(axis=0)
+    xmax, ymax, zmax = foreground.max(axis=0)
+    mask_x = ((cloud[:, 0] > xmin - outlier) & (cloud[:, 0] < xmax + outlier))
+    mask_y = ((cloud[:, 1] > ymin - outlier) & (cloud[:, 1] < ymax + outlier))
+    mask_z = ((cloud[:, 2] > zmin - outlier) & (cloud[:, 2] < zmax + outlier))
+    #mask_z = cloud[:, 2]
+    workspace_mask = (mask_x & mask_y & mask_z)
+    #workspace_mask = (mask_x & mask_y)
+
+    workspace_mask = workspace_mask.reshape([h, w])
+
+    if debug:
+        foreground_mask = (seg == obj_id)
+        visualize_masked_cloud(
+            cloud,
+            foreground_mask,
+            color=[1.0, 0.0, 0.0],
+            title="Target Foreground",
+            base_cloud=cloud
+        )
+        # visualize_masked_cloud(cloud, workspace_mask,
+        #                     title="Final Surrounding Mask",
+        #                     base_cloud=cloud)
+    return workspace_mask
+
+@numba.njit(cache=True)
+def transform_point_cloud_4x4_njit(cloud, transform):
+    mat_3x4 = transform[:3, :]
+    mat_3x4_T_contig = np.ascontiguousarray(mat_3x4.T)
+    ones = np.ones((cloud.shape[0], 1), dtype=cloud.dtype)
+    cloud_homogeneous = np.concatenate((cloud, ones), axis=1)
+    cloud_transformed = np.dot(cloud_homogeneous, mat_3x4_T_contig)
+    return cloud_transformed
