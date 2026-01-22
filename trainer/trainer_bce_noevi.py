@@ -44,7 +44,7 @@ class Config:
     data_dir: str = '/home/kimseungjun/task/PointTransformer/dataset/suctionnet'
     label_key: str = "label"
     val_ratio: float = 0.2
-    batch_size: int = 4
+    batch_size: int = 8
     hidden: int = 64
     epochs: int = 30
     lr: float = 1e-4
@@ -274,23 +274,24 @@ def train_loop(log):
             train_data,
             batch_size=batch_size,
             shuffle=True,
-            num_workers=4,
+            num_workers=6,
             collate_fn=unified_collate_fn,
             pin_memory=True,
             drop_last=True,
             persistent_workers=True,
-            prefetch_factor=2,
+            prefetch_factor=1,
         )
+    
     test_data_loader = torch.utils.data.DataLoader(
             valid_data,
             batch_size=batch_size,
             shuffle=False,
-            num_workers=4,
+            num_workers=6,
             collate_fn=unified_collate_fn,
             pin_memory=True,
             drop_last=True,
             persistent_workers=True,
-            prefetch_factor=2,
+            prefetch_factor=1,
         )
 
     My_suction_model = PTCrossATT()

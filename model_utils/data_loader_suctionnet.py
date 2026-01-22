@@ -325,7 +325,7 @@ class PT_dataset(Dataset):
     NORMALIZATION_DEBUG_SAMPLES = 5
 
     def __init__(self, root, camera='kinect', split='train', input_size=(480, 480), use_color: bool = False,log=None):
-        self.logger = log
+        #self.logger = log
         
         self.root = root
         self.data_path = []
@@ -375,6 +375,7 @@ class PT_dataset(Dataset):
                 self.normalpath.append(os.path.join(root, 'normals', x, camera, str(img_num).zfill(4) + '.npy'))
                 self.suctionnesspath.append(
                         os.path.join(root, 'suction', x, camera, str(img_num).zfill(4) + '.npz'))
+        self.outlier = 0.05
         ###########################################
         sample_keys = ["coord", "normal"]
         if self.use_color:
@@ -533,9 +534,7 @@ class PT_dataset(Dataset):
 
         #######여기까지가 전체 scene pcd들
         #target과 그 주위 정보를 어떻게 crop할것인가?
-        #time_4 = time.time()
-        outlier = 0.05
-        
+
         #mode = 'up'
         while 1:
             choose_idx = np.random.choice(np.arange(len(obj_idxs)))
@@ -556,8 +555,8 @@ class PT_dataset(Dataset):
             idxs1 = np.arange(inst_mask_len)
             idxs2 = np.random.choice(inst_mask_len, self.num_points - inst_mask_len, replace=True)
             idxs = np.concatenate([idxs1, idxs2], axis=0)
-        print(f'get_object_index: {obj_idxs[choose_idx]}, {choose_idx}')
-        self.logger.info(f'get_object_index: {obj_idxs[choose_idx]}, {choose_idx}')
+        #print(f'get_object_index: {obj_idxs[choose_idx]}, {choose_idx}')
+        #self.logger.info(f'get_object_index: {obj_idxs[choose_idx]}, {choose_idx}')
         #     print('여기 실행은 됨?')
         #     #outlier = 0.05
         # #time_5 = time.time()
@@ -565,7 +564,7 @@ class PT_dataset(Dataset):
         # print('inst_mask_len',inst_mask_len)
         # print('outlier_size',outlier)
         ######pick feature
-        target_sur_mask = get_target_surrounding_mask(cloud=cloud,seg=seg,obj_id = obj_idxs[choose_idx], trans=camera_pose,outlier=outlier)
+        target_sur_mask = get_target_surrounding_mask(cloud=cloud,seg=seg,obj_id = obj_idxs[choose_idx], trans=camera_pose,outlier=self.outlier)
         target_sur_mask = target_sur_mask[mask]
         target_sur_mask = target_sur_mask[valid_mask]
 
@@ -633,7 +632,7 @@ class PT_dataset(Dataset):
                 )
                 # 1. 콘솔 출력 (터미널에서 바로 확인용)
                 print(f"\n🚨 {error_msg}")
-                self.logger.info(f"{error_msg}")
+                #self.logger.info(f"{error_msg}")
                 # 여기서 에러를 발생시켜 훈련을 멈추고 로그를 확인하게 함
                 #raise ValueError("Point Cloud Scale/Outlier Error: 범위가 너무 커서 모델이 터집니다.")
 
@@ -815,11 +814,23 @@ class PT_dataset(Dataset):
         scene_index = self.sceneIds.index(find_scene_id)
 
         index = scene_index*256 + ann
-        num_pt = 512
-        color = np.array(Image.open(
-            self.colorpath[index]), dtype=np.float32)
-        depth = np.array(Image.open(self.depthpath[index]))
-        seg = np.array(Image.open(self.labelpath[index]))
+        num_pt = 1024
+        # color = np.array(Image.open(
+        #     self.colorpath[index]), dtype=np.float32)
+        
+        color = self._imread_or_fail(self.colorpath[index], cv2.IMREAD_UNCHANGED)
+        color = cv2.cvtColor(color, cv2.COLOR_BGR2RGB) # 여기서 순서를 뒤집어줍니다.
+        color = color.astype(np.float32)
+
+#        depth = np.array(Image.open(self.depthpath[index]))
+        depth = self._imread_or_fail(self.depthpath[index], cv2.IMREAD_UNCHANGED).astype(np.float32)
+        depth = depth.astype(np.float32)
+
+#        seg = np.array(Image.open(self.labelpath[index]))
+        seg = cv2.imread(self.labelpath[index], cv2.IMREAD_UNCHANGED)
+        seg   = self._imread_or_fail(self.labelpath[index], cv2.IMREAD_UNCHANGED).astype(np.float32)
+        seg = seg.astype(np.float32)
+
         meta = scio.loadmat(self.metapath[index])
         scene = self.scenename[index]
         normal = np.load(self.normalpath[index])
@@ -837,7 +848,7 @@ class PT_dataset(Dataset):
         
         camera = CameraInfo(1280.0, 720.0, intrinsic[0][0], intrinsic[1][1], intrinsic[0][2], intrinsic[1][2],
                             factor_depth)
-        cloud = create_point_cloud_from_depth_image(depth, camera, organized=False)
+        cloud = create_point_cloud_from_depth_image(depth, camera, organized=True)
         depth_mask = (depth > 0)
         #seg_mask = (seg > 0)
         
@@ -855,13 +866,27 @@ class PT_dataset(Dataset):
         seg_masked = seg[mask]
         normal_masked = normal
         
+        valid_mask = depth_mask[mask] < 3000
+        
+        cloud_masked  = cloud_masked[valid_mask]
+        color_masked  = color_masked[valid_mask]
+        seg_masked    = seg_masked[valid_mask]
+        normal_masked = normal_masked[valid_mask]
+        #depth_masked  = depth_masked[valid_mask]
+        seal_score = seal_score[valid_mask]
+
+        #######여기까지가 전체 scene pcd들
+        #target과 그 주위 정보를 어떻게 crop할것인가?
+        #time_4 = time.time()
+        
+        
         # Process each object instance
         label_pick_point = []
         label_pick_normal = []
 
         samples = []
         seg_idxs = np.unique(seg)
-        print(f"seg_idxs: {seg_idxs}")
+        #print(f"seg_idxs: {seg_idxs}")
         for index,obj_idx in enumerate(obj_idxs):
             if obj_idx == 0:
                 print("check_1")
@@ -879,13 +904,27 @@ class PT_dataset(Dataset):
                 idxs2 = np.random.choice(inst_mask_len, num_pt - inst_mask_len, replace=True)
                 idxs = np.concatenate([idxs1, idxs2], axis=0)
 
-            target_sur_mask = get_target_surrounding_mask(cloud=cloud_masked,seg=seg_masked,obj_id = obj_idx, trans=camera_pose,outlier=0.02)
-
+            #scene pcd
+            target_sur_mask = get_target_surrounding_mask(cloud=cloud,seg=seg,obj_id = obj_idx, trans=camera_pose,outlier=self.outlier)
+            target_sur_mask = target_sur_mask[mask]
+            target_sur_mask = target_sur_mask[valid_mask]
 
             #target object pcd
             target_object_pcd = cloud_masked[inst_mask]
             target_object_color = color_masked[inst_mask]
             target_object_normal = normal_masked[inst_mask]
+
+            center = target_object_pcd.mean(axis=0)
+            target_dist = np.linalg.norm(target_object_pcd - center, axis=1)
+            r = np.percentile(target_dist, 97)  # 상위 3% 제거
+            mask_outlier = target_dist < r
+            if mask_outlier.sum() > 0:
+                target_object_pcd = target_object_pcd[mask_outlier]
+                target_object_color = target_object_color[mask_outlier]
+                target_object_normal = target_object_normal[mask_outlier]
+            else:
+                # 필터링했더니 다 사라지면, 그냥 원본(foreground)을 씀
+                pass
 
             ######pick feature
             inst_cloud = cloud_masked[inst_mask][idxs]
@@ -904,11 +943,17 @@ class PT_dataset(Dataset):
             inst_wrench_score = self.get_wrench_score(inst_cloud, inst_normals, obj_pose_list[0], camera_pose)
 
 
+            cloud_sur  = cloud_masked[target_sur_mask]
+            color_sur  = color_masked[target_sur_mask]
+            seg_sur    = seg_masked[target_sur_mask]
+            normal_sur = normal_masked[target_sur_mask]
+            seal_sur   = seal_score[target_sur_mask]
+
+
             scene_data_dict = {
-                "coord": cloud_masked.astype(np.float32),
-                "normal": normal_masked.astype(np.float32), # 색상 없으면 0이나 normal 사용
-                "color": color_masked.astype(np.float32),    # Regression Target (Score)
-                "segment": np.zeros(len(normal_masked), dtype=np.int32)
+                "coord": cloud_sur.astype(np.float32),
+                "normal": normal_sur.astype(np.float32), # 색상 없으면 0이나 normal 사용
+                "color": color_sur.astype(np.float32),    # Regression Target (Score)
             }
 
             scene_data_dict,shift1,shift2 = self.scene_transform(input=scene_data_dict)
@@ -922,7 +967,6 @@ class PT_dataset(Dataset):
                 "coord": target_points.astype(np.float32),
                 "normal": target_normals.astype(np.float32), # 색상 없으면 0이나 normal 사용
                 "color": target_colors.astype(np.float32), 
-                "segment": np.zeros(len(target_points), dtype=np.int32)
             }
 
             target_data_dict = self.target_transform(input=target_data_dict,shift1=shift1,shift2=shift2)
@@ -943,7 +987,7 @@ class PT_dataset(Dataset):
             label_pick_point.append(inst_cloud.astype(np.float32))
             label_pick_normal.append(inst_normals.astype(np.float32))
         
-        batch = unified_collate_fn(samples)
+        #batch = unified_collate_fn(samples)
                 # 리스트 → 텐서
         label_pick_point = torch.from_numpy(
             np.stack(label_pick_point, axis=0)
@@ -954,7 +998,7 @@ class PT_dataset(Dataset):
         ).float()
 
 
-        return batch, label_pick_point, label_pick_normal
+        return samples, label_pick_point, label_pick_normal
         #이게 b가 object 갯수,
 
 
@@ -981,7 +1025,7 @@ if __name__ == '__main__':
     split_mode = args.mode
     #split_mode = 'test_seen'
     obj_idx = args.obj_idx
-    data = PT_dataset(suction_file_path,split=split_mode,camera='realsense', use_color=True,obj_idx=obj_idx)
+    data = PT_dataset(suction_file_path,split=split_mode,camera='realsense', use_color=True)
     
     start = args.start_idx
     end = min(start + args.num_samples, len(data))
@@ -993,19 +1037,19 @@ if __name__ == '__main__':
     # ⭐ 반드시 unified_collate_fn을 인자로 넣어줘야 합니다.
     train_loader = DataLoader(
         subset_data, 
-        batch_size=1,         # 1보다 큰 값도 테스트해 보세요
+        batch_size=4,         # 1보다 큰 값도 테스트해 보세요
         shuffle=False, 
-        num_workers=0,
+        num_workers=4,
         collate_fn=unified_collate_fn  # 이 부분이 빠지면 list가 반환됩니다.
     )
 
     print("Start Training Loop Check...")
     start_origin_time = time.time()
     for batch in tqdm(train_loader):
-        pass
-        # start_time = time.time()
+        #pass
+        start_time = time.time()
         # # print('load time')
-        # print(start_time-start_origin_time)
+        print(start_time-start_origin_time)
         # # # 구조 체크
         # # scene_feat = batch['scene']['feat']    
         # # target_feat = batch['target']['feat']  
@@ -1024,4 +1068,4 @@ if __name__ == '__main__':
         # # return_time = time.time()
         # # print('---------------loader time--------------')
         # # print(return_time-start_time)
-        # start_origin_time = time.time()
+        start_origin_time = time.time()

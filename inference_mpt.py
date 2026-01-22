@@ -18,7 +18,7 @@ pointcept_path = os.environ.get('POINTCEPT_PATH', None)
 if pointcept_path is None:
     # 프로젝트 내 Pointcept-main 디렉토리 찾기
     base_dir = os.path.dirname(os.path.abspath(__file__))
-    pointcept_path = os.path.join(base_dir, 'MPT_cross_attention', 'Pointcept-main')
+    pointcept_path = os.path.join(base_dir, 'MPT_cross_attention_0119', 'Pointcept-main')
     
     # Pointcept-main이 없으면 기본 경로 시도
     if not os.path.exists(pointcept_path):
@@ -32,16 +32,14 @@ else:
     print("Please set POINTCEPT_PATH environment variable or ensure Pointcept-main is in MPT_cross_attention/")
 sys.path.insert(0, "/home/kimseungjun/task/PointTransformer/MPT_cross_attention")
 #from utils.data_utils import CameraInfo, create_point_cloud_from_depth_image, get_workspace_mask
-from MPT_cross_attention.models.My_model import PTCrossATT
-from MPT_cross_attention.model_utils.data_loader_suctionnet import (
+from MPT_cross_attention_0119.models.My_model import PTCrossATT
+from MPT_cross_attention_0119.model_utils.data_loader_suctionnet import (
     CenterShift, NormalizeColor, ToTensor, Collect, GridSample, SphereCrop
 )
-from pointcept.datasets.transform import Compose
-
-from model_utils.loader_utils import (CenterShift,NormalizeColor,ToTensor,Collect,GridSample,SphereCrop,
+from MPT_cross_attention_0119.model_utils.loader_utils import (CenterShift,NormalizeColor,ToTensor,Collect,GridSample,SphereCrop,
                                         CameraInfo, create_point_cloud_from_depth_image,get_workspace_mask)
 
-from model_utils.data_loader_suctionnet import PT_dataset, unified_collate_fn
+from MPT_cross_attention_0119.model_utils.data_loader_suctionnet import PT_dataset, unified_collate_fn
 
 
 import random
@@ -64,9 +62,9 @@ suction_radius = 0.01
 parser = argparse.ArgumentParser()
 parser.add_argument('--split', default='test_seen', help='dataset split [default: test_seen]')
 parser.add_argument('--camera', default='realsense', help='camera to use [default: realsense]')
-parser.add_argument('--dump_dir', default='mpt_cross_attention', help='where to save')
+parser.add_argument('--dump_dir', default='mpt_cross_attention_0119', help='where to save')
 parser.add_argument('--gpu_id', default='0', help='GPU index')
-parser.add_argument('--checkpoint_path', default='MPT_cross_attention/runs_PT/1/best_model_loss.pth', help='path to checkpoint')
+parser.add_argument('--checkpoint_path', default='MPT_cross_attention_0119/runs_PT/latest_model.pth', help='path to checkpoint')
 parser.add_argument('--seg_model', default='uois', help='segmentation model [uois/uoais]')
 parser.add_argument('--dataset_root', default='/home/kimseungjun/datasets/graspnet_data/suctionnet', help='where dataset is')
 parser.add_argument('--voxel_size', type=float, default=0.005, help='voxel size for point cloud processing')
@@ -126,6 +124,10 @@ CenterShift2 = CenterShift(apply_z=False)
 normalizecolors = NormalizeColor()
 totensor = ToTensor()
 collect = Collect(keys=["coord", "normal", "color", "segment"])
+
+def chunk_list(lst, chunk_size):
+    for i in range(0, len(lst), chunk_size):
+        yield lst[i:i + chunk_size]
 
 from collections.abc import Mapping, Sequence
 def to_device(data, device):
@@ -233,18 +235,50 @@ def target_transform(input_dict, shift1, shift2, debug=False):
 def inference(scene_idx,valid_data):
     infer_time_list = []
     for anno_idx in range(256):
-        batch_data,pick_suction_points,pick_normal_points = valid_data.test_inference(scene_idx,anno_idx)
+        samples,pick_suction_points,pick_normal_points = valid_data.test_inference(scene_idx,anno_idx)
         
-        batch = to_device(batch_data, device)
-        label = batch.pop("label")
-        pick_feature = torch.cat([label['coord'], label['normal']], dim=-1)
-        inputs = batch
-        pred_score_logit  = net(inputs,pick_feature)
-        np_pred_score  = torch.sigmoid(pred_score_logit).detach().cpu().numpy()
-        scores = pred_score_logit.squeeze(-1)
+        chunk_size = 4  # or 5
+        all_scores = []
+        all_sigmas = []
+
+        start = 0
+        for chunk in chunk_list(samples, chunk_size):
+            batch_data = unified_collate_fn(chunk)
+            batch = to_device(batch_data, device)
+            label = batch.pop("label")
+            pick_feature = torch.cat([label['coord'], label['normal']], dim=-1)
+            inputs = batch
+            with torch.no_grad():
+                pred_score_logit,pred_sigma_logit  = net(inputs,pick_feature)
+
+            all_scores.append(pred_score_logit.detach().cpu())
+            all_sigmas.append(pred_sigma_logit.detach().cpu())
+
+            torch.cuda.empty_cache()  # optional but helpful
+
+
+        pred_score_logit = torch.cat(all_scores, dim=0)   # (B_total, N, 1)
+        pred_sigma_logit = torch.cat(all_sigmas, dim=0)
+
+        val_unc_min = pred_sigma_logit.min(dim=1, keepdim=True)[0] # (8, 1, 1)
+        val_unc_max = pred_sigma_logit.max(dim=1, keepdim=True)[0] # (8, 1, 1)
+        # min-max normalization
+        val_uncertainty_norm = (pred_sigma_logit - val_unc_min) / (val_unc_max - val_unc_min + 1e-6)
+
+        val_uncertainty_flat  = val_uncertainty_norm.squeeze(-1)
+
+        scores_flat = pred_score_logit.squeeze(-1)
         #scores = np_pred_score.squeeze(-1)
-        top_k = min(200, scores.shape[1])
-        top_indices = np.argsort(-scores, axis=1)[:, :top_k]
+        topk_scores, topk_indices = torch.topk(scores_flat*(1-val_uncertainty_flat), k=200, dim=1, largest=True, sorted=True)
+
+        scores = scores_flat.detach().cpu().numpy()
+        top_suction_indices = topk_indices.detach().cpu().numpy()
+
+        if torch.is_tensor(pick_normal_points):
+            pick_normal_points = pick_normal_points.numpy()
+        if torch.is_tensor(pick_suction_points):
+            pick_suction_points = pick_suction_points.numpy()
+
         B = scores.shape[0]
         batch_idx = np.arange(B)[:, None]
         # top_scores, top_indices = torch.topk(
@@ -252,11 +286,13 @@ def inference(scene_idx,valid_data):
         # )
 
         suction_arr = np.concatenate([
-            scores[batch_idx, top_indices][..., np.newaxis],      # (B, K, 1)
-            pick_suction_points[batch_idx, top_indices],          # (B, K, 3)
-            pick_normal_points[batch_idx, top_indices]             # (B, K, 3)
+            scores[batch_idx, top_suction_indices][..., np.newaxis],      # (B, K, 1)
+            pick_normal_points[batch_idx, top_suction_indices] ,
+            pick_suction_points[batch_idx, top_suction_indices],          # (B, K, 3)
         ], axis=-1)
-        
+
+        suction_arr = suction_arr.reshape(-1, 7)
+
         if len(suction_arr)>0:
             suction_dir = os.path.join(dump_dir, split, 'scene_%04d'%scene_idx, camera, 'suction')
             os.makedirs(suction_dir, exist_ok=True)
@@ -269,7 +305,7 @@ def inference(scene_idx,valid_data):
 
 if __name__ == "__main__":
     scene_list = []
-    valid_data=PT_dataset(dataset_root,split=split,camera='realsense', use_color=True)
+    valid_data=PT_dataset(dataset_root,split=split,camera='realsense', use_color=False)
 
     if split == 'test':
         for i in range(100, 190):
