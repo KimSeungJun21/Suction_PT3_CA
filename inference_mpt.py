@@ -1,0 +1,311 @@
+import os
+import sys
+import argparse
+import numpy as np
+import torch
+import torch.nn.functional as F
+from PIL import Image
+import scipy.io as scio
+import time
+import pickle
+
+# Add paths for MPT model
+os.environ.pop("BOOST_ROOT", None)
+
+# 현재 파일의 디렉토리 (MPT_cross_attention)
+current_dir = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, current_dir)
+
+# Pointcept 라이브러리 경로 설정
+pointcept_path = os.environ.get('POINTCEPT_PATH', None)
+if pointcept_path is None:
+    # 프로젝트 루트 디렉토리 찾기
+    base_dir = os.path.dirname(current_dir)  # UISN-master
+    pointcept_path = os.path.join(base_dir, 'Pointcept-main')
+    
+    # Pointcept-main이 없으면 기본 경로 시도
+    if not os.path.exists(pointcept_path):
+        pointcept_path = "/home/robot/Downloads/UISN-master/Pointcept-main"
+
+if os.path.exists(pointcept_path):
+    sys.path.insert(0, pointcept_path)
+    print(f"Pointcept path: {pointcept_path}")
+else:
+    print(f"Warning: Pointcept path not found: {pointcept_path}")
+    print("Please set POINTCEPT_PATH environment variable or ensure Pointcept-main is in MPT_cross_attention/")
+
+#from utils.data_utils import CameraInfo, create_point_cloud_from_depth_image, get_workspace_mask
+from models.My_model import PTCrossATT
+from model_utils.data_loader_suctionnet import (
+    CenterShift, NormalizeColor, ToTensor, Collect, GridSample, SphereCrop
+)
+from pointcept.datasets.transform import Compose
+
+from model_utils.loader_utils import (CenterShift,NormalizeColor,ToTensor,Collect,GridSample,SphereCrop,
+                                        CameraInfo, create_point_cloud_from_depth_image,get_workspace_mask)
+
+from model_utils.data_loader_suctionnet import PT_dataset, unified_collate_fn
+
+
+import random
+def setup_seed(seed):
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    np.random.seed(seed)
+    random.seed(seed)
+    torch.backends.cudnn.deterministic = True
+
+setup_seed(0)
+
+minimum_num_pt = 50
+num_pt = 1024
+width = 1280
+height = 720
+suction_height = 0.1
+suction_radius = 0.01
+
+parser = argparse.ArgumentParser()
+parser.add_argument('--split', default='test_seen', help='dataset split [default: test_seen]')
+parser.add_argument('--camera', default='realsense', help='camera to use [default: realsense]')
+parser.add_argument('--dump_dir', default='mpt_cross_attention', help='where to save')
+parser.add_argument('--gpu_id', default='0', help='GPU index')
+parser.add_argument('--checkpoint_path', default='MPT_cross_attention/runs_PT/1/best_model_loss.pth', help='path to checkpoint')
+parser.add_argument('--seg_model', default='uois', help='segmentation model [uois/uoais]')
+parser.add_argument('--dataset_root', default='/media/robot/72B2379FB23766AF/suctionnet/dataset', help='where dataset is')
+parser.add_argument('--voxel_size', type=float, default=0.005, help='voxel size for point cloud processing')
+cfgs = parser.parse_args()
+print(cfgs)
+
+device = torch.device("cuda:{}".format(cfgs.gpu_id) if torch.cuda.is_available() else "cpu")
+split = cfgs.split
+camera = cfgs.camera
+dataset_root = cfgs.dataset_root
+checkpoint_path = cfgs.checkpoint_path
+seg_model = cfgs.seg_model
+voxel_size = cfgs.voxel_size
+
+if seg_model not in ['uoais', 'uois']:
+    raise ValueError('unsupported segmentation model: ' + seg_model)
+
+dump_dir = os.path.join('experiment', cfgs.dump_dir)
+torch.cuda.set_device(device)
+
+# Load MPT model
+print(f"Loading model from {checkpoint_path}")
+net = PTCrossATT(hidden_dim=512, nhead=4)
+net.to(device)
+
+if os.path.exists(checkpoint_path):
+    checkpoint = torch.load(checkpoint_path, map_location=device)
+    if 'model_state_dict' in checkpoint:
+        net.load_state_dict(checkpoint['model_state_dict'])
+    elif 'state_dict' in checkpoint:
+        net.load_state_dict(checkpoint['state_dict'])
+    else:
+        net.load_state_dict(checkpoint)
+    print("Model loaded successfully")
+else:
+    print(f"Warning: Checkpoint not found at {checkpoint_path}, using untrained model")
+
+net.eval()
+
+# Setup transforms (similar to data loader)
+# Note: mode='train'을 사용 (test mode는 list를 반환하므로 부적합)
+# GridSample의 keys에 모든 필드를 포함하여 동일한 크기로 유지
+# IMPORTANT: Train 코드(trainer_bce_noevi.py)는 grid_size=0.05를 사용하므로, 일관성을 위해 0.05로 고정
+# voxel_size는 다른 용도(get_visible_pcd 등)로 사용되지만, GridSample에는 사용하지 않음
+CenterShift1 = CenterShift(apply_z=True)
+# Train과 일관성을 위해 grid_size=0.05로 하드코딩 (trainer_bce_noevi.py의 PT_data_loader와 동일)
+grid_size = 0.02 # Train 코드와 일치하도록 고정
+gridsample = GridSample(
+    grid_size=grid_size, 
+    mode='train', 
+    return_grid_coord=True, 
+    hash_type="fnv",
+    keys=("coord", "normal", "color", "segment")  # 모든 필드를 동일하게 처리
+)
+spherecrop = SphereCrop(point_max=30000, mode='random')  # train과 동일하게 30000 사용
+CenterShift2 = CenterShift(apply_z=False)
+normalizecolors = NormalizeColor()
+totensor = ToTensor()
+collect = Collect(keys=["coord", "normal", "color", "segment"])
+
+from collections.abc import Mapping, Sequence
+def to_device(data, device):
+    """
+    딕셔너리나 리스트가 중첩되어 있어도 끝까지 파고들어서 
+    모든 Tensor를 device로 옮겨주는 함수
+    """
+    if isinstance(data, torch.Tensor):
+        return data.to(device, non_blocking=True)
+    elif isinstance(data, Mapping):  # 딕셔너리인 경우 (scene, target, label 등)
+        return {k: to_device(v, device) for k, v in data.items()}
+    elif isinstance(data, Sequence) and not isinstance(data, (str, bytes)): # 리스트인 경우
+        return [to_device(d, device) for d in data]
+    else:
+        return data
+
+def _format_tensor_info(tensor, max_samples=3):
+    """Format tensor information for debugging (shape + first few samples)"""
+    if tensor is None or isinstance(tensor, str):
+        return str(tensor)
+    if isinstance(tensor, (torch.Tensor, np.ndarray)):
+        shape = tensor.shape
+        if len(tensor) > 0:
+            samples = tensor[:max_samples] if len(tensor) > max_samples else tensor
+            return f"{shape} (first {min(max_samples, len(tensor))}: {samples.tolist() if len(samples) <= max_samples else '...'})"
+        else:
+            return f"{shape} (empty)"
+    return str(tensor)
+
+def _get_shape(data_dict, key):
+    """Helper function to get shape safely"""
+    val = data_dict.get(key)
+    if val is None:
+        return 'N/A'
+    if isinstance(val, (np.ndarray, torch.Tensor)):
+        return val.shape
+    return type(val).__name__
+
+def scene_transform(input_dict, debug=False):
+    """Transform scene point cloud"""
+    if debug:
+        print(f"  [Scene Transform] Input: coord={input_dict['coord'].shape}, normal={input_dict['normal'].shape}, color={input_dict['color'].shape}")
+    
+    data_dict, shift1 = CenterShift1(input_dict)
+    if debug:
+        print(f"  [After CenterShift1] coord={_get_shape(data_dict, 'coord')}, normal={_get_shape(data_dict, 'normal')}, color={_get_shape(data_dict, 'color')}")
+    
+    data_dict = gridsample(data_dict)
+    if debug:
+        print(f"  [After GridSample] coord={_get_shape(data_dict, 'coord')}, normal={_get_shape(data_dict, 'normal')}, color={_get_shape(data_dict, 'color')}")
+    
+    data_dict = spherecrop(data_dict)
+    if debug:
+        print(f"  [After SphereCrop] coord={_get_shape(data_dict, 'coord')}, normal={_get_shape(data_dict, 'normal')}, color={_get_shape(data_dict, 'color')}")
+    
+    data_dict, shift2 = CenterShift2(data_dict)
+    if debug:
+        print(f"  [After CenterShift2] coord={_get_shape(data_dict, 'coord')}, normal={_get_shape(data_dict, 'normal')}, color={_get_shape(data_dict, 'color')}")
+    
+    data_dict = normalizecolors(data_dict)
+    if debug:
+        print(f"  [After NormalizeColor] coord={_get_shape(data_dict, 'coord')}, normal={_get_shape(data_dict, 'normal')}, color={_get_shape(data_dict, 'color')}")
+    
+    data_dict = totensor(data_dict)
+    if debug:
+        print(f"  [After ToTensor] coord={_get_shape(data_dict, 'coord')}, normal={_get_shape(data_dict, 'normal')}, color={_get_shape(data_dict, 'color')}")
+    
+    data_dict = collect(data_dict)
+    if debug:
+        print(f"  [After Collect] coord={_get_shape(data_dict, 'coord')}, normal={_get_shape(data_dict, 'normal')}, color={_get_shape(data_dict, 'color')}")
+    
+    return data_dict, shift1, shift2
+
+def target_transform(input_dict, shift1, shift2, debug=False):
+    """Transform target point cloud"""
+    if debug:
+        print(f"  [Target Transform] Input: coord={input_dict['coord'].shape}, normal={input_dict['normal'].shape}, color={input_dict['color'].shape}")
+    
+    input_dict["coord"] = input_dict["coord"] - shift1
+    data_dict = gridsample(input_dict)
+    if debug:
+        print(f"  [After GridSample] coord={_get_shape(data_dict, 'coord')}, normal={_get_shape(data_dict, 'normal')}, color={_get_shape(data_dict, 'color')}")
+    
+    data_dict = spherecrop(data_dict)
+    if debug:
+        print(f"  [After SphereCrop] coord={_get_shape(data_dict, 'coord')}, normal={_get_shape(data_dict, 'normal')}, color={_get_shape(data_dict, 'color')}")
+    
+    data_dict["coord"] = data_dict["coord"] - shift2
+    data_dict = normalizecolors(data_dict)
+    if debug:
+        print(f"  [After NormalizeColor] coord={_get_shape(data_dict, 'coord')}, normal={_get_shape(data_dict, 'normal')}, color={_get_shape(data_dict, 'color')}")
+    
+    data_dict = totensor(data_dict)
+    if debug:
+        print(f"  [After ToTensor] coord={_get_shape(data_dict, 'coord')}, normal={_get_shape(data_dict, 'normal')}, color={_get_shape(data_dict, 'color')}")
+    
+    data_dict = collect(data_dict)
+    if debug:
+        print(f"  [After Collect] coord={_get_shape(data_dict, 'coord')}, normal={_get_shape(data_dict, 'normal')}, color={_get_shape(data_dict, 'color')}")
+    
+    return data_dict
+
+
+
+def inference(scene_idx, valid_data):
+    infer_time_list = []
+    for anno_idx in range(256):
+        # 1. 데이터 로드 및 추론
+        batch_data, pick_suction_points, pick_normal_points = valid_data.test_inference(scene_idx, anno_idx)
+        
+        batch = to_device(batch_data, device)
+        label = batch.pop("label")
+        pick_feature = torch.cat([label['coord'], label['normal']], dim=-1)
+        
+        pred_score_logit, pred_sigma = net(batch, pick_feature)  # 모델이 (score, sigma) 튜플 반환
+        # print(f"pred_score_logit shape: {pred_score_logit.shape}, pred_sigma shape: {pred_sigma.shape}")
+        # 2. 확률값 변환 및 Numpy화 (중요!)
+        # 모델에서 이미 sigmoid가 적용되어 있으므로 추가 sigmoid 불필요
+        prob_scores = pred_score_logit.squeeze(-1).detach().cpu().numpy() # (B, 1024)
+        # print(f"prob_scores shape: {prob_scores.shape}, sample values: {prob_scores[0, :5]}")
+        
+        
+        # 3. Top-K 인덱스 추출
+        top_k = min(200, prob_scores.shape[1])
+        top_indices = np.argsort(-prob_scores, axis=1)[:, :top_k]
+        
+        B = prob_scores.shape[0]
+        batch_idx = np.arange(B)[:, None]
+
+        # Tensor인 경우 Numpy로 변환 (안전장치)
+        if torch.is_tensor(pick_normal_points):
+            pick_normal_points = pick_normal_points.numpy()
+        if torch.is_tensor(pick_suction_points):
+            pick_suction_points = pick_suction_points.numpy()
+
+        # 4. 순서 교정 및 2D 평탄화 (Score, Normal, Point)
+        suction_arr = np.concatenate([
+            prob_scores[batch_idx, top_indices][..., np.newaxis], # Col 0: Score
+            pick_normal_points[batch_idx, top_indices],           # Col 1-3: Direction (Normal)
+            pick_suction_points[batch_idx, top_indices],          # Col 4-6: Translation (Point)
+        ], axis=-1)
+        
+        # (B, K, 7) -> (B*K, 7)로 변환하여 평가 엔진 호환성 확보
+        suction_arr = suction_arr.reshape(-1, 7)
+        
+        # 5. 저장
+        if len(suction_arr) > 0:
+            suction_dir = os.path.join(dump_dir, split, 'scene_%04d'%scene_idx, camera, 'suction')
+            os.makedirs(suction_dir, exist_ok=True)
+            # npz 내부에 저장될 때의 키 값 문제를 피하기 위해 .npy 저장을 권장하거나 키를 명시하세요.
+            save_path = os.path.join(suction_dir, f'{anno_idx:04d}.npz')
+            np.savez(save_path, suction_arr)  # 키 이름 없이 저장하면 자동으로 'arr_0'로 저장됨
+            print(f'Saving: {save_path}')
+
+
+
+if __name__ == "__main__":
+    scene_list = []
+    valid_data=PT_dataset(dataset_root,split=split,camera='realsense', use_color=True)
+
+    if split == 'test':
+        for i in range(100, 190):
+            scene_list.append(i)
+    elif split == 'test_seen':
+        for i in range(100, 130):
+            scene_list.append(i)
+    elif split == 'test_similar':
+        for i in range(130, 160):
+            scene_list.append(i)
+    elif split == 'test_novel':
+        for i in range(160, 190):
+            scene_list.append(i)
+    else:
+        print('invalid split')
+        exit(1)
+
+    for scene_idx in scene_list:
+        print(f"Processing scene {scene_idx}...")
+        inference(scene_idx,valid_data)
+
