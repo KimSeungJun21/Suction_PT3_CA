@@ -8,10 +8,11 @@ from torch.utils.data import Dataset, random_split
 import os, json, glob, random
 os.environ.pop("BOOST_ROOT", None)
 sys.path.insert(0, "/home/kimseungjun/task/PointTransformer/Pointcept")
-sys.path.insert(0, "/home/kimseungjun/task/PointTransformer/MPT_cross_attention_0119")
+sys.path.insert(0, "/home/kimseungjun/task/PointTransformer/MPT_0119")
 
 from model_utils.loader_utils import (CenterShift,NormalizeColor,ToTensor,Collect,GridSample,SphereCrop,CenterShiftGrid,
-                                        CameraInfo, create_point_cloud_from_depth_image,get_workspace_mask,get_target_surrounding_mask)
+                                        CameraInfo, create_point_cloud_from_depth_image,get_workspace_mask,get_target_surrounding_mask,
+                                        RandomScale,RandomJitter,RandomDropout,RandomRotate)
 from functools import partial
 #from pointcept.datasets.transform import Compose, TRANSFORMS
 
@@ -351,7 +352,7 @@ class PT_dataset(Dataset):
         elif split == 'test_novel':
             self.sceneIds = list(range(160, 190))
         self.sceneIds = ['scene_{}'.format(str(x).zfill(4)) for x in self.sceneIds]
-
+        self.grid_size = 0.002
         self.colorpath = []
         self.depthpath = []
         self.labelpath = []
@@ -381,9 +382,9 @@ class PT_dataset(Dataset):
         if self.use_color:
             sample_keys.append("color")
         self.CenterShift1 = CenterShift(apply_z=True)
-        self.gridsample = GridSample(grid_size=0.002, # 0.05에서 다시 정밀하게 조정 (필요시)
+        self.gridsample = GridSample(grid_size=self.grid_size, # 0.05에서 다시 정밀하게 조정 (필요시)
                 hash_type="fnv",
-                mode="train",
+                mode=split,
                 return_grid_coord=True,
                 keys=tuple(sample_keys),)
         self.spherecrop = SphereCrop(point_max=30000, mode="random")
@@ -394,6 +395,15 @@ class PT_dataset(Dataset):
         self.collect = Collect( 
                 keys=("coord", "grid_coord"),
                 feat_keys=("normal",) + (("color",) if self.use_color else ()),)
+
+        #RandomScale,RandomJitter,RandomDropout,RandomRotate)
+        self.randomdropout = RandomDropout(dropout_ratio=0.2, dropout_application_ratio=0.2)
+        self.randomsrotate_x = RandomRotate(angle=[-1, 1], axis="z", center=[0, 0, 0], p=0.5)
+        self.randomsrotate_y = RandomRotate(angle=[-0.02, 0.02], axis="x", p=0.5)
+        self.randomsrotate_z = RandomRotate(angle=[-0.02, 0.02], axis="y", p=0.5)
+        self.randomscale = RandomScale(scale=[0.95, 1.05])
+        self.randomjitter = RandomJitter(sigma=0.005, clip=0.02)
+
 
     def __len__(self):
         return len(self.depthpath)
@@ -431,33 +441,20 @@ class PT_dataset(Dataset):
     
     #@profile
     def _get_item(self, index):
-        #index = 4292
-        #print('get_iterm_index:',index)
-        # color = np.array(Image.open(
-        #     self.colorpath[index]), dtype=np.float32)
-        time_1 = time.time()
-        #color = cv2.imread(self.colorpath[index], cv2.IMREAD_UNCHANGED)
         color = self._imread_or_fail(self.colorpath[index], cv2.IMREAD_UNCHANGED)
         color = cv2.cvtColor(color, cv2.COLOR_BGR2RGB) # 여기서 순서를 뒤집어줍니다.
         color = color.astype(np.float32)
-        #depth = np.array(Image.open(self.depthpath[index]))
-        #depth = cv2.imread(self.depthpath[index], cv2.IMREAD_UNCHANGED)
+
         depth = self._imread_or_fail(self.depthpath[index], cv2.IMREAD_UNCHANGED).astype(np.float32)
         depth = depth.astype(np.float32)
-        #depth = np.clip(depth, 0, 3000.0)
-        # MAX_DEPTH_MM = 3000.0  # 2미터 (환경에 따라 1500~3000 조절)
-        # depth[depth > MAX_DEPTH_MM] = 0
 
-        #depth = cv2.imread(self.depthpath[index], cv2.IMREAD_UNCHANGED).astype(np.float32) / 1000.0
-        #seg = np.array(Image.open(self.labelpath[index]))
         seg = cv2.imread(self.labelpath[index], cv2.IMREAD_UNCHANGED)
         seg   = self._imread_or_fail(self.labelpath[index], cv2.IMREAD_UNCHANGED).astype(np.float32)
 
         seg = seg.astype(np.float32)
-        #time_1_1 = time.time()
+
         meta = scio.loadmat(self.metapath[index])
-#        meta = scio.loadmat(self.metapath[index], simplify_cells=True)
-        #time_2 = time.time()
+
         scene = self.scenename[index]
         normal = np.load(self.normalpath[index])
         suctionness = np.load(self.suctionnesspath[index])
@@ -472,41 +469,10 @@ class PT_dataset(Dataset):
             print(repr(e))
             print(scene)
 
-        # choose_idx=self.obj_idx
-        
-        # if choose_idx>len(obj_idxs)-1:
-        #     # 1. 최소한의 점 개수 (너무 적으면 k-NN 등에서 터질 수 있으니 100개 정도)
-        #     D_N = 100
-        #     dummy_pc = np.zeros((D_N, 3), dtype=np.float32)
-        #     dummy_feat = np.zeros((D_N, 3), dtype=np.float32)
-        #     dummy_score = np.zeros((D_N,), dtype=np.float32)
-
-        #     # 2. Transform에 넣을 Raw Dict 준비
-        #     # (이걸 통과시켜야 'grid_coord' 같은 필수 키값들이 생성됨)
-        #     dummy_raw_scene = {"coord": dummy_pc, "normal": dummy_feat, "color": dummy_feat}
-        #     dummy_raw_target = {"coord": dummy_pc, "normal": dummy_feat, "color": dummy_feat}
-
-        #     # 3. Transform 통과 (중요: 그래야 Collate_fn에서 안 죽음)
-        #     # shift 값은 0으로 가정
-        #     d_scene, s1, s2 = self.scene_transform(dummy_raw_scene)
-        #     d_target,_,_ = self.scene_transform(dummy_raw_target)
-
-        #     # 4. 정답(Label) 데이터 깡통
-        #     d_query = {
-        #         "coord": dummy_pc,
-        #         "normal": dummy_feat,
-        #         "seal_score": dummy_score,
-        #         "wrench_score": dummy_score
-        #     }
-
-        #     # 5. 즉시 리턴 (뒤쪽 코드 실행 X)
-        #     return {"scene": d_scene, "target": d_target},d_query
-
         camera = CameraInfo(1280.0, 720.0, intrinsic[0][0], intrinsic[1][1], intrinsic[0][2], intrinsic[1][2],
                             factor_depth)
         cloud = create_point_cloud_from_depth_image(depth, camera, organized=True)
     
-        #time_3 = time.time()
         depth_mask = (depth > 0)
         if self.remove_outlier:
             camera_poses = np.load(os.path.join(self.root, 'scenes', scene, self.camera, 'camera_poses.npy'))
@@ -517,7 +483,6 @@ class PT_dataset(Dataset):
         else:
             mask = depth_mask
 
-        #depth와 workspace를 결합하여 mask를 만듬
         cloud_masked = cloud[mask]
         color_masked = color[mask]
         seg_masked = seg[mask]
@@ -532,10 +497,6 @@ class PT_dataset(Dataset):
         #depth_masked  = depth_masked[valid_mask]
         seal_score = seal_score[valid_mask]
 
-        #######여기까지가 전체 scene pcd들
-        #target과 그 주위 정보를 어떻게 crop할것인가?
-
-        #mode = 'up'
         while 1:
             choose_idx = np.random.choice(np.arange(len(obj_idxs)))
             # if choose_idx>len(obj_idxs)-1:
@@ -555,14 +516,6 @@ class PT_dataset(Dataset):
             idxs1 = np.arange(inst_mask_len)
             idxs2 = np.random.choice(inst_mask_len, self.num_points - inst_mask_len, replace=True)
             idxs = np.concatenate([idxs1, idxs2], axis=0)
-        #print(f'get_object_index: {obj_idxs[choose_idx]}, {choose_idx}')
-        #self.logger.info(f'get_object_index: {obj_idxs[choose_idx]}, {choose_idx}')
-        #     print('여기 실행은 됨?')
-        #     #outlier = 0.05
-        # #time_5 = time.time()
-        # print('path',self.colorpath[index])
-        # print('inst_mask_len',inst_mask_len)
-        # print('outlier_size',outlier)
         ######pick feature
         target_sur_mask = get_target_surrounding_mask(cloud=cloud,seg=seg,obj_id = obj_idxs[choose_idx], trans=camera_pose,outlier=self.outlier)
         target_sur_mask = target_sur_mask[mask]
@@ -589,13 +542,7 @@ class PT_dataset(Dataset):
         else:
             # 필터링했더니 다 사라지면, 그냥 원본(foreground)을 씀
             pass
-        
-        
-        # target_object_pcd = target_object_pcd[target_dist < r]
-        # target_object_color = target_object_color[target_dist < r]
-        # target_object_normal = target_object_normal[target_dist < r]
 
-        
 
         obj_pose = np.transpose(poses, (2, 0, 1))[choose_idx]
         obj_pose_list = [obj_pose]
@@ -613,7 +560,7 @@ class PT_dataset(Dataset):
 
 # ------------------- [안전장치 시작] -------------------
         # 모델 Config에 있는 voxel_size와 동일하게 맞춰주세요 (보통 0.02 또는 0.04)
-        CHECK_VOXEL_SIZE = 0.002
+        CHECK_VOXEL_SIZE = self.grid_size
         OCTREE_LIMIT = 65536  # 2^16 (Depth 16의 한계값)
 
         if len(cloud_sur) > 0:
@@ -654,22 +601,25 @@ class PT_dataset(Dataset):
         }
         #time_7 = time.time()
 
-        scene_data_dict,shift1,shift2 = self.scene_transform(input=raw_scene_data_dict)
-        target_data_dict = self.target_transform(input=raw_target_data_dict,shift1=shift1,shift2=shift2)
+        # scene_data_dict,shift1,shift2 = self.scene_transform(input=raw_scene_data_dict)
+        # target_data_dict = self.target_transform(input=raw_target_data_dict,shift1=shift1,shift2=shift2)
 
-        #print(raw_scene_data_dict['coord'].shape)
+        # #print(raw_scene_data_dict['coord'].shape)
 
-        #time_8 = time.time()
-        labels_coord = inst_cloud - shift1 - shift2
-        label_color = inst_color/ 127.5 - 1
-        query_data_dict = {
-                    "coord": labels_coord.astype(np.float32),   # 학습할 위치 (t)
+        # #time_8 = time.time()
+        # labels_coord = inst_cloud - shift1 - shift2
+        # label_color = inst_color/ 127.5 - 1
+        raw_query_data_dict = {
+                    "coord": inst_cloud.astype(np.float32),   # 학습할 위치 (t)
                     #'corlor': label_color.astype(np.float32),
                     "normal": inst_normals.astype(np.float32), # 학습할 방향 (Rotated Normal)
                     "seal_score": inst_seal_score.astype(np.float32),   # 정답 점수
                     "wrench_score": inst_wrench_score.astype(np.float32)
                 }
-        time_9 = time.time()
+        
+        scene_data_dict,target_data_dict,query_data_dict = self.transform(scene_input=raw_scene_data_dict,
+                                                                          target_input=raw_target_data_dict,
+                                                                          pick_input=raw_query_data_dict)
         ###full visualization
         # full_scene_pcd = o3d.geometry.PointCloud()
         # full_scene_pcd.points = o3d.utility.Vector3dVector(cloud_sur.astype(np.float64))
@@ -771,12 +721,18 @@ class PT_dataset(Dataset):
         return wrench_score
     
     #@profile
-    def scene_transform(self, input = None):
-        sample_keys = ["coord", "normal", "segment"]
+    def transform(self,scene_input,target_input,pick_input,mode = 'train'):
+        sample_keys = ["coord", "normal"]
         if self.use_color:
             sample_keys.append("color")
-
-        data_dict,shift1 = self.CenterShift1(input)
+        data_dict,shift1 = self.CenterShift1(scene_input)
+        #data_dict = self.randomdropout(data_dict)
+        if mode == 'train':
+            data_dict,center_z,rot_z = self.randomsrotate_z(data_dict)
+        # data_dict,center_x,rot_x = self.randomsrotate_x(data_dict)
+        # data_dict,center_y,rot_y = self.randomsrotate_y(data_dict)
+        #data_dict,scale = self.randomscale(data_dict)
+        #data_dict,jitter = self.randomjitter(data_dict)
         data_dict = self.gridsample(data_dict)
         data_dict = self.spherecrop(data_dict)
         data_dict,shift2 = self.CenterShift2(data_dict)
@@ -786,28 +742,57 @@ class PT_dataset(Dataset):
         data_dict = self.totensor(data_dict)
         data_dict = self.collect(data_dict)
 
-        return data_dict,shift1,shift2
+        target_input["coord"] -= shift1
+        #target_input = self.randomdropout(target_input)
+        if mode == 'train':
+            target_input["coord"] -= center_z
+            target_input["coord"] = np.dot(target_input["coord"], np.transpose(rot_z))
+            target_input["coord"] += center_z
+            target_input["normal"] = np.dot(target_input["normal"], np.transpose(rot_z))
 
-    #@profile
-    def target_transform(self,include_color: bool = False, input = None, shift1=0,shift2=0):
-        sample_keys = ["coord", "normal", "segment"]
-        if include_color:
-            sample_keys.append("color")
-        #scene_CenterShift1 = CenterShift(apply_z=True)
-        input["coord"] -= shift1
-        
-        #data_dict,shift1 = self.CenterShift1(input)
-        data_dict = self.gridsample(input)
-        data_dict = self.spherecrop(data_dict)
-        data_dict["coord"] -= shift2
-        #data_dict = self.centershiftgrid(data_dict)
-        #data_dict,shift2 = self.CenterShift2(data_dict)
-        if include_color:
-            data_dict = self.normalizecolors(data_dict)
-        data_dict = self.totensor(data_dict)
-        data_dict = self.collect(data_dict)
+        # target_input["coord"] -= center_x
+        # target_input["coord"] = np.dot(target_input["coord"], np.transpose(rot_x))
+        # target_input["coord"] += center_x
+        # target_input["normal"] = np.dot(target_input["normal"], np.transpose(rot_x))
 
-        return data_dict
+        # target_input["coord"] -= center_y
+        # target_input["coord"] = np.dot(target_input["coord"], np.transpose(rot_y))
+        # target_input["coord"] += center_y
+        # target_input["normal"] = np.dot(target_input["normal"], np.transpose(rot_y))
+
+        #target_input["coord"] -= jitter
+        #target_input["coord"] *= scale
+        target_data_dict = self.gridsample(target_input)
+        target_data_dict = self.spherecrop(target_data_dict)
+        target_data_dict["coord"] -= shift2
+        target_data_dict = self.totensor(target_data_dict)
+        target_data_dict = self.collect(target_data_dict)
+
+        ######pick
+        pick_input["coord"] -= shift1
+        if mode == 'train':
+            pick_input["coord"] -= center_z
+            pick_input["coord"] = np.dot(pick_input["coord"], np.transpose(rot_z))
+            pick_input["coord"] += center_z
+            pick_input["normal"] = np.dot(pick_input["normal"], np.transpose(rot_z))
+
+        # pick_input["coord"] -= center_x
+        # pick_input["coord"] = np.dot(pick_input["coord"], np.transpose(rot_x))
+        # pick_input["coord"] += center_x
+        # pick_input["normal"] = np.dot(pick_input["normal"], np.transpose(rot_x))
+
+        # pick_input["coord"] -= center_y
+        # pick_input["coord"] = np.dot(pick_input["coord"], np.transpose(rot_y))
+        # pick_input["coord"] += center_y
+        # pick_input["normal"] = np.dot(pick_input["normal"], np.transpose(rot_y))
+        #pick_input["coord"] -= jitter
+
+        pick_input["coord"] = pick_input["coord"].astype(np.float32)
+        if "normal" in pick_input:
+            pick_input["normal"] = pick_input["normal"].astype(np.float32)
+
+
+        return data_dict, target_data_dict, pick_input
 
     def test_inference(self,input_index,ann):
         find_scene_id = f'scene_0{input_index}'
@@ -950,36 +935,40 @@ class PT_dataset(Dataset):
             seal_sur   = seal_score[target_sur_mask]
 
 
-            scene_data_dict = {
+            raw_scene_data_dict = {
                 "coord": cloud_sur.astype(np.float32),
                 "normal": normal_sur.astype(np.float32), # 색상 없으면 0이나 normal 사용
                 "color": color_sur.astype(np.float32),    # Regression Target (Score)
             }
 
-            scene_data_dict,shift1,shift2 = self.scene_transform(input=scene_data_dict)
+            #scene_data_dict,shift1,shift2 = self.scene_transform(input=scene_data_dict)
 
             target_points = np.asarray(target_object_pcd)
             target_colors = np.asarray(target_object_color)
             #target_colors = np.asarray(target_model.colors)
             target_normals = np.asarray(target_object_normal)
 
-            target_data_dict = {
+            raw_target_data_dict = {
                 "coord": target_points.astype(np.float32),
                 "normal": target_normals.astype(np.float32), # 색상 없으면 0이나 normal 사용
                 "color": target_colors.astype(np.float32), 
             }
 
-            target_data_dict = self.target_transform(input=target_data_dict,shift1=shift1,shift2=shift2)
+            #target_data_dict = self.target_transform(input=target_data_dict,shift1=shift1,shift2=shift2)
 
-            labels_coord = inst_cloud - shift1 - shift2
-            label_color = inst_color/ 127.5 - 1
-            query_data_dict = {
-                        "coord": labels_coord.astype(np.float32),   # 학습할 위치 (t)
+            #labels_coord = inst_cloud - shift1 - shift2
+            #label_color = inst_color/ 127.5 - 1
+            raw_query_data_dict = {
+                        "coord": inst_cloud.astype(np.float32),   # 학습할 위치 (t)
                         #'corlor': label_color.astype(np.float32),
                         "normal": inst_normals.astype(np.float32), # 학습할 방향 (Rotated Normal)
                         "seal_score": inst_seal_score.astype(np.float32),   # 정답 점수
                         "wrench_score": inst_wrench_score.astype(np.float32)
                     }
+            scene_data_dict,target_data_dict,query_data_dict = self.transform(scene_input=raw_scene_data_dict,
+                                                                    target_input=raw_target_data_dict,
+                                                                    pick_input=raw_query_data_dict)
+
             samples.append((
                 {"scene": scene_data_dict, "target": target_data_dict},
                 query_data_dict

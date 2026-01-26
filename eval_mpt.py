@@ -40,7 +40,7 @@ def evaluate(cfgs):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('--split', default='test_seen', help='dataset split [default: test_seen]')
+    parser.add_argument('--split', default='test_novel', help='dataset split [default: test_seen]')
     parser.add_argument('--camera', default='realsense', help='camera to use [default: realsense]')
     parser.add_argument('--dump_dir', default='mpt_cross_attention_0119', help='where to save')
     parser.add_argument('--dataset_root', default='/home/kimseungjun/datasets/graspnet_data/suctionnet', help='where dataset is')

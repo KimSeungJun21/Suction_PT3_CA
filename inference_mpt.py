@@ -60,11 +60,11 @@ suction_height = 0.1
 suction_radius = 0.01
 
 parser = argparse.ArgumentParser()
-parser.add_argument('--split', default='test_seen', help='dataset split [default: test_seen]')
+parser.add_argument('--split', default='test_novel', help='dataset split [default: test_seen]')
 parser.add_argument('--camera', default='realsense', help='camera to use [default: realsense]')
 parser.add_argument('--dump_dir', default='mpt_cross_attention_0119', help='where to save')
 parser.add_argument('--gpu_id', default='0', help='GPU index')
-parser.add_argument('--checkpoint_path', default='MPT_cross_attention_0119/runs_PT/latest_model.pth', help='path to checkpoint')
+parser.add_argument('--checkpoint_path', default='MPT_cross_attention_0119/runs_PT/best_model_loss.pth', help='path to checkpoint')
 parser.add_argument('--seg_model', default='uois', help='segmentation model [uois/uoais]')
 parser.add_argument('--dataset_root', default='/home/kimseungjun/datasets/graspnet_data/suctionnet', help='where dataset is')
 parser.add_argument('--voxel_size', type=float, default=0.005, help='voxel size for point cloud processing')
