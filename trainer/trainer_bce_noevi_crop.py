@@ -46,13 +46,18 @@ class Config:
     epochs: int = 30
     lr: float = 1e-4
     seed: int = 22
-    save_dir: str = "./runs_PT"
+    save_dir: str = "./runs_PT_collision_improved"  # ✅ Collision 개선 모델 전용 경로
     pos_weight: float = 1.0
     wd: float = 1e-4
+    # ✅ 3단계: Multi-task Loss 설정
+    collision_loss_weight: float = 3.0  # λ 값 (2.0 ~ 5.0 권장)
+    # ✅ 4단계: Hard Mining 설정
+    hard_mining_threshold: float = 0.8  # 고득점 기준 (0.8 이상) - 골든 라인과 일치
+    hard_mining_weight: float = 10.0  # 고득점 충돌 지점 가중치
     # ✅ wandb 설정 추가
     wandb_project: str = "cmes-PT"
     wandb_entity: str = None  # None이면 기본 사용자
-    wandb_name: str = "cmes-PT-experiment"
+    wandb_name: str = "cmes-PT-collision-improved"  # ✅ Collision 개선 모델 구분
 # ---- Early Stopping ----
     patience: int = 50        # 개선 없음을 몇 epoch까지 허용할지
     min_delta_loss: float = 1e-4   # '개선'으로 인정할 최소 향상(accuracy 기준)
@@ -206,6 +211,53 @@ class FocalLoss(nn.Module):
         else:
             return F_loss
 
+# ✅ 3단계: Focal Loss for Collision (불균형 데이터 대응)
+class FocalLossCollision(nn.Module):
+    def __init__(self, alpha=0.75, gamma=2.0):
+        """
+        Focal Loss with Class-balanced Alpha
+        
+        Args:
+            alpha: 충돌(1) 클래스에 대한 가중치 (0.75 권장)
+            gamma: Focusing parameter (2.0 권장)
+        
+        수식:
+            alpha_t = alpha if t=1 else (1-alpha)
+            FL(p_t) = -alpha_t * (1 - p_t)^gamma * log(p_t)
+        """
+        super(FocalLossCollision, self).__init__()
+        self.alpha = alpha
+        self.gamma = gamma
+        self.bce = nn.BCEWithLogitsLoss(reduction='none')
+
+    def forward(self, logits, targets):
+        """
+        logits: (B, N) 또는 (B, N, 1) - Collision logits (sigmoid 전)
+        targets: (B, N) - Collision labels (0 or 1)
+        
+        Returns:
+            Focal Loss with Class-balanced Alpha
+        """
+        # 차원 정리
+        if logits.dim() > targets.dim():
+            logits = logits.squeeze(-1)
+        
+        # BCE Loss 계산
+        BCE_loss = self.bce(logits, targets.float())  # (B, N)
+        
+        # 예측 확률 (pt)
+        # pt = p if t=1 else (1-p), where p = sigmoid(logit)
+        p = torch.sigmoid(logits)  # (B, N)
+        pt = p * targets + (1 - p) * (1 - targets)  # (B, N)
+        
+        # Class-balanced Alpha: 충돌(1)에는 alpha, 비충돌(0)에는 (1-alpha)
+        alpha_t = self.alpha * targets + (1 - self.alpha) * (1 - targets)  # (B, N)
+        
+        # Focal Loss 계산
+        F_loss = alpha_t * (1 - pt) ** self.gamma * BCE_loss  # (B, N)
+        
+        return F_loss.mean()
+
 class AleatoricLoss(nn.Module):
 
     def __init__(self, is_log_sigma, res_loss='l2', nb_samples=10):
@@ -296,6 +348,11 @@ def train_loop():
 
     # Regression 사용: SuctionNet의 정교한 점수를 활용하기 위해 MSE(Regression) 사용
     # weighted_mse_loss 함수를 사용하여 성공률이 높은 샘플에 더 큰 가중치 부여
+    
+    # ✅ 3단계: Focal Loss for Collision 초기화 (Class-balanced Alpha 적용)
+    # alpha=0.75: 충돌(1) 샘플에 0.75, 비충돌(0) 샘플에 0.25 가중치 부여
+    # → 충돌 샘플의 목소리를 3배 키워서 불균형 데이터 문제 해결
+    focal_loss_collision = FocalLossCollision(alpha=0.75, gamma=2.0).to(device)
 
 
     set_seed(CFG.seed)
@@ -319,7 +376,14 @@ def train_loop():
                 "patience": CFG.patience,
                 "val_ratio": CFG.val_ratio,
                 "seed": CFG.seed,
-                "data_loader": "crop_version"  # ✅ Crop 버전 사용 표시
+                "data_loader": "crop_version",  # ✅ Crop 버전 사용 표시
+                # ✅ Collision Loss 설정
+                "collision_loss_weight": CFG.collision_loss_weight,  # λ = 3.0 (Task Balance)
+                "focal_alpha": 0.75,  # α = 0.75 (Class Balance: 충돌 샘플 가중치)
+                "focal_gamma": 2.0,
+                # ✅ Hard Mining 설정
+                "hard_mining_threshold": CFG.hard_mining_threshold,  # 0.8 (골든 라인)
+                "hard_mining_weight": CFG.hard_mining_weight,  # 10.0
             }
         )
         wandb.define_metric("epoch")
@@ -343,6 +407,7 @@ def train_loop():
 # 에폭별 통계 저장용 리스트
         epoch_total_loss = []
         epoch_score_loss = []
+        epoch_collision_loss = []  # ✅ Collision Loss 추가
         epoch_score_ap_20   = []  # AP 저장용 리스트
         epoch_score_ap_40   = []
         epoch_score_ap_60   = []
@@ -365,16 +430,37 @@ def train_loop():
             # 라벨 GPU 이동 및 차원 맞추기
             seal_label_score = label['seal_score'].float().to(device)         # (B, N)
             wrench_label_score = label['wrench_score'].float().to(device)
-            label_score = seal_label_score * wrench_label_score  # (B, N) - 0~1 사이 값
             
-            # 모델 출력: 단일 Pick Success Score [cite: 19]
+            # ✅ Collision 라벨 로드
+            collision_label = label.get('collision', torch.zeros_like(seal_label_score)).float().to(device)  # (B, N)
+            
+            # ✅ 1단계: 최종 점수 계산 시 collision 적용
+            # 최종 점수 = (seal × wrench) × (1 - collision)
+            label_score = (seal_label_score * wrench_label_score) * (1 - collision_label)  # (B, N) - 0~1 사이 값
+            
+            # 모델 출력: Score와 Collision Logit [cite: 19]
             # Regression 사용: 출력은 이미 Sigmoid를 거쳐 [0, 1] 범위
-            pred_score = My_suction_model(inputs, pick_feature) # (B, N_picks, 1)
+            pred_score, pred_collision_logit = My_suction_model(inputs, pick_feature) # (B, N_picks, 1), (B, N_picks, 1)
+            
+            # ✅ 4단계: Hard Mining - 고득점 충돌 지점 마스크 생성
+            # 원래 점수(충돌 보정 전)를 사용하여 고득점 충돌 지점 식별
+            original_score = seal_label_score * wrench_label_score  # 충돌 보정 전 점수
+            hard_mining_mask = (original_score >= CFG.hard_mining_threshold) & (collision_label > 0.5)  # (B, N)
+            
+            # ✅ 4단계: Hard Mining 가중치 적용
+            score_weights = torch.where(hard_mining_mask, 
+                                       torch.ones_like(label_score) * CFG.hard_mining_weight,
+                                       torch.ones_like(label_score))
             
             # Loss 계산: Regression - SuctionNet의 정교한 점수 활용
-            loss_score = weighted_mse_loss(pred_score.squeeze(-1), label_score, weight_val=2.0)
+            score_diff = (pred_score.squeeze(-1) - label_score) ** 2
+            loss_score = (score_diff * score_weights).mean()
+            
+            # ✅ 3단계: Collision Loss (Focal Loss)
+            loss_collision = focal_loss_collision(pred_collision_logit, collision_label)
 
-            total_loss = (1.0 * loss_score) #+ (1.0 * loss_collision)
+            # ✅ 3단계: Multi-task Loss
+            total_loss = loss_score + CFG.collision_loss_weight * loss_collision
             
             # ✅ Gradient Accumulation: loss를 accumulation_steps로 나눠서 평균화
             # 이렇게 하면 여러 mini-batch의 gradient를 누적한 후 업데이트
@@ -413,8 +499,10 @@ def train_loop():
             if count % 10 == 0:
                 times = time_stamp() # (함수 정의되어 있다고 가정)
                 print(f"[{times}] Epoch: {e} | Iter: {iter_range}")
-                print(f"  Total Loss: {total_loss.item():.4f}")
+                print(f"  Total Loss: {total_loss.item() * accumulation_steps:.4f}")
                 print(f"  - Score Loss: {loss_score.item():.4f}")
+                print(f"  - Collision Loss: {loss_collision.item():.4f} (weight={CFG.collision_loss_weight})")
+                print(f"  - Hard Mining Points: {hard_mining_mask.sum().item()}")
                 print(f"  Current AP 0.2: {precision_at_k_20:.4f}")
                 print(f"  Current AP 0.4: {precision_at_k_40:.4f}")
                 print(f"  Current AP 0.6: {precision_at_k_60:.4f}")
@@ -437,6 +525,7 @@ def train_loop():
                 "epoch": e,
                 "train/total_loss": np.mean(epoch_total_loss),
                 "train/score_loss": np.mean(epoch_score_loss),
+                "train/collision_loss": np.mean(epoch_collision_loss),  # ✅ Collision Loss 추가
                 "train/AP@0.2": train_ap_20,
                 "train/AP@0.4": train_ap_40,
                 "train/AP@0.6": train_ap_60,
@@ -446,6 +535,7 @@ def train_loop():
 
         val_epoch_total_loss = []
         val_epoch_score_loss = []
+        val_epoch_collision_loss = []  # ✅ Collision Loss 추가
         val_epoch_score_ap_20   = []  # AP 저장용 리스트
         val_epoch_score_ap_40   = []
         val_epoch_score_ap_60   = []
@@ -463,16 +553,34 @@ def train_loop():
                 # 라벨 GPU 이동 및 차원 맞추기
                 val_seal_label_score = val_label['seal_score'].float().to(device)         # (B, N)
                 val_wrench_label_score = val_label['wrench_score'].float().to(device)
-                val_label_score = val_seal_label_score * val_wrench_label_score  # (B, N) - 0~1 사이 값
+                
+                # ✅ Collision 라벨 로드
+                val_collision_label = val_label.get('collision', torch.zeros_like(val_seal_label_score)).float().to(device)
+                
+                # ✅ 1단계: 최종 점수 계산 시 collision 적용
+                # 최종 점수 = (seal × wrench) × (1 - collision)
+                val_label_score = (val_seal_label_score * val_wrench_label_score) * (1 - val_collision_label)  # (B, N) - 0~1 사이 값
 
-                # 모델 출력: 단일 Pick Success Score [cite: 19]
+                # 모델 출력: Score와 Collision Logit [cite: 19]
                 # Regression 사용: 출력은 이미 Sigmoid를 거쳐 [0, 1] 범위
-                val_pred_score = My_suction_model(val_inputs, val_pick_feature) # (B, N_picks, 1)
+                val_pred_score, val_pred_collision_logit = My_suction_model(val_inputs, val_pick_feature) # (B, N_picks, 1), (B, N_picks, 1)
+                
+                # ✅ 4단계: Hard Mining (Validation에도 적용)
+                # 원래 점수(충돌 보정 전)를 사용하여 고득점 충돌 지점 식별
+                val_original_score = val_seal_label_score * val_wrench_label_score  # 충돌 보정 전 점수
+                val_hard_mining_mask = (val_original_score >= CFG.hard_mining_threshold) & (val_collision_label > 0.5)
+                val_score_weights = torch.where(val_hard_mining_mask,
+                                               torch.ones_like(val_label_score) * CFG.hard_mining_weight,
+                                               torch.ones_like(val_label_score))
                 
                 # Loss 계산: Regression - SuctionNet의 정교한 점수 활용
-                val_loss_score = weighted_mse_loss(val_pred_score.squeeze(-1), val_label_score, weight_val=2.0)
+                val_score_diff = (val_pred_score.squeeze(-1) - val_label_score) ** 2
+                val_loss_score = (val_score_diff * val_score_weights).mean()
+                
+                # ✅ 3단계: Collision Loss
+                val_loss_collision = focal_loss_collision(val_pred_collision_logit, val_collision_label)
 
-                val_total_loss = (1.0 * val_loss_score) #+ (1.0 * val_loss_collision)
+                val_total_loss = val_loss_score + CFG.collision_loss_weight * val_loss_collision
 
 
                 # (3) Score AP 계산 (Regression: 출력은 이미 [0, 1] 범위)
@@ -499,6 +607,7 @@ def train_loop():
 
                 val_epoch_total_loss.append(val_total_loss.item())
                 val_epoch_score_loss.append(val_loss_score.item())
+                val_epoch_collision_loss.append(val_loss_collision.item())
 
             mean_val_loss = np.mean(val_epoch_total_loss)
             val_ap_20 = np.mean(val_epoch_score_ap_20)
@@ -519,6 +628,9 @@ def train_loop():
 
             times = time_stamp()
             print(f"[{times}] Validation Epoch: {e}")
+            print(f"  Val Loss: {mean_val_loss:.4f}")
+            print(f"  - Score Loss: {np.mean(val_epoch_score_loss):.4f}")
+            print(f"  - Collision Loss: {np.mean(val_epoch_collision_loss):.4f}")
             print(f"  AP@0.2: {val_ap_20:.4f}")
             print(f"  AP@0.4: {val_ap_40:.4f}")
             print(f"  AP@0.6: {val_ap_60:.4f}")
@@ -530,16 +642,22 @@ def train_loop():
             'model_state_dict': My_suction_model.state_dict(),
             'optimizer_state_dict': optimizer.state_dict(),
             'val_loss': mean_val_loss,
+            'config': {
+                'collision_loss_weight': CFG.collision_loss_weight,
+                'focal_alpha': 0.75,
+                'hard_mining_threshold': CFG.hard_mining_threshold,
+                'hard_mining_weight': CFG.hard_mining_weight,
+            }
         }
 
         # 1. 최신 모델 저장 (언제든 이어 학습할 수 있도록)
-        latest_path = os.path.join(CFG.save_dir, "latest_model.pth")
+        latest_path = os.path.join(CFG.save_dir, "latest_model_collision_improved.pth")
         torch.save(checkpoint, latest_path)
 
         # 2. 베스트 모델 저장 (Validation Loss 기준 최소값 갱신 시)
         if mean_val_loss < best_val_loss:
             best_val_loss = mean_val_loss
-            best_path = os.path.join(CFG.save_dir, "best_model_loss.pth")
+            best_path = os.path.join(CFG.save_dir, "best_model_collision_improved.pth")
             torch.save(checkpoint, best_path)
             print(f"⭐ Best Model Saved! Loss: {best_val_loss:.4f} (Epoch {e})")
         

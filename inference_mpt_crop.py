@@ -142,8 +142,9 @@ def inference(scene_idx, valid_data):
         pick_feature = torch.cat([label['coord'], label['normal']], dim=-1)
         
         with torch.no_grad():
-            # ✅ noevi_crop 모델은 score만 반환 (sigma 없음)
-            pred_score = net(batch, pick_feature)  # (B, N_picks, 1)
+            # ✅ 모델이 score와 collision_logit을 반환하므로 수정
+            pred_score, pred_collision_logit = net(batch, pick_feature)  # (B, N_picks, 1), (B, N_picks, 1)
+            # Score만 사용 (Collision 정보는 필요시 사용 가능)
         
         # 2. 확률값 변환 및 Numpy화 (중요!)
         # 모델에서 이미 sigmoid가 적용되어 있으므로 추가 sigmoid 불필요

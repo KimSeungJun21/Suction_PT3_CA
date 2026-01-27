@@ -474,6 +474,21 @@ class PT_dataset(Dataset):
         normal = np.load(self.normalpath[index])
         suctionness = np.load(self.suctionnesspath[index])
         seal_score = suctionness['seal_score']
+        # ✅ Collision 정보 로드 (1단계: 라벨 전처리)
+        if 'collision' in suctionness.keys():
+            collision = suctionness['collision']
+            if len(collision.shape) == 3:
+                collision = collision.reshape(-1, collision.shape[-1])[:, 0] if collision.shape[-1] > 0 else collision.reshape(-1)
+            elif len(collision.shape) == 2:
+                collision = collision.flatten()
+        else:
+            # Collision 정보가 없으면 모두 False로 설정
+            if len(seal_score.shape) == 3:
+                collision = np.zeros(seal_score.shape[0] * seal_score.shape[1], dtype=bool)
+            elif len(seal_score.shape) == 2:
+                collision = np.zeros(seal_score.shape[0], dtype=bool)
+            else:
+                collision = np.zeros(seal_score.shape[0], dtype=bool)
         #time_2_1 = time.time()
         try:
             obj_idxs = meta['cls_indexes'].flatten().astype(np.int32)
@@ -517,6 +532,9 @@ class PT_dataset(Dataset):
         camera = CameraInfo(1280.0, 720.0, intrinsic[0][0], intrinsic[1][1], intrinsic[0][2], intrinsic[1][2],
                             factor_depth)
         cloud = create_point_cloud_from_depth_image(depth, camera, organized=True)
+        
+        # ✅ H, W 정의 (collision 마스킹에 필요)
+        H, W = cloud.shape[:2]
     
         #time_3 = time.time()
         depth_mask = (depth > 0)
@@ -535,6 +553,38 @@ class PT_dataset(Dataset):
         seg_masked = seg[mask]
         normal_masked = normal
         
+        # ✅ seal_score를 mask에 맞게 먼저 처리 (test_inference와 동일한 로직)
+        if len(seal_score.shape) == 3 and seal_score.shape[:2] == (H, W):
+            seal_score = seal_score.reshape(-1, seal_score.shape[-1])[mask]
+        elif len(seal_score.shape) == 2:
+            if seal_score.shape[0] == H * W:
+                seal_score_reshaped = seal_score.reshape(H, W, seal_score.shape[1])
+                seal_score = seal_score_reshaped[mask]
+            elif seal_score.shape[0] == mask.sum():
+                # seal_score가 이미 mask가 적용된 상태
+                pass
+            else:
+                # 예외 처리
+                if seal_score.shape[0] > mask.sum():
+                    seal_score = seal_score[:mask.sum()]
+                else:
+                    padding = np.zeros((mask.sum() - seal_score.shape[0], seal_score.shape[1]), dtype=seal_score.dtype)
+                    seal_score = np.concatenate([seal_score, padding], axis=0)
+        elif len(seal_score.shape) == 1:
+            if seal_score.shape[0] == H * W:
+                seal_score_reshaped = seal_score.reshape(H, W)
+                seal_score = seal_score_reshaped[mask]
+            elif seal_score.shape[0] == mask.sum():
+                # seal_score가 이미 mask가 적용된 상태
+                pass
+            else:
+                # 예외 처리
+                if seal_score.shape[0] > mask.sum():
+                    seal_score = seal_score[:mask.sum()]
+                else:
+                    padding = np.zeros(mask.sum() - seal_score.shape[0], dtype=seal_score.dtype)
+                    seal_score = np.concatenate([seal_score, padding])
+        
         valid_mask = depth_mask[mask] < 3000
 
         cloud_masked  = cloud_masked[valid_mask]
@@ -543,6 +593,19 @@ class PT_dataset(Dataset):
         normal_masked = normal_masked[valid_mask]
         #depth_masked  = depth_masked[valid_mask]
         seal_score = seal_score[valid_mask]
+        # ✅ Collision 정보도 마스킹 적용 (seal_score와 동일한 방식)
+        if len(collision.shape) == 2 and collision.shape[:2] == (H, W):
+            collision = collision.reshape(-1)[mask][valid_mask]
+        elif len(collision.shape) == 1:
+            if collision.shape[0] == H * W:
+                collision = collision.reshape(H, W)[mask][valid_mask]
+            elif collision.shape[0] == mask.sum():
+                collision = collision[valid_mask]
+            else:
+                # 이미 valid_mask가 적용된 상태
+                collision = collision[:valid_mask.sum()] if collision.shape[0] >= valid_mask.sum() else np.pad(collision, (0, valid_mask.sum() - collision.shape[0]), constant_values=False)
+        else:
+            collision = np.zeros(valid_mask.sum(), dtype=bool)
 
         #######여기까지가 전체 scene pcd들
         #target과 그 주위 정보를 어떻게 crop할것인가?
@@ -587,6 +650,8 @@ class PT_dataset(Dataset):
         inst_normals = normal_masked[inst_mask][idxs]
         inst_seal_score = seal_score[inst_mask][idxs]
         inst_seal_score = inst_seal_score[:, 0]
+        # ✅ Collision 정보도 샘플링
+        inst_collision = collision[inst_mask][idxs]
 
         target_object_pcd = cloud_masked[inst_mask]
         target_object_color = color_masked[inst_mask]
@@ -615,7 +680,9 @@ class PT_dataset(Dataset):
         obj_pose_list = [obj_pose]
         inst_wrench_score = self.get_wrench_score(inst_cloud, inst_normals, obj_pose_list[0], camera_pose)
         
-        
+        # ✅ 1단계: 라벨 전처리 - 충돌 정보는 그대로 저장 (최종 점수 계산 시 적용)
+        # 각 점수는 원본 그대로 저장하고, 최종 점수 계산 시 collision을 적용
+        # 최종 점수 = (seal × wrench) × (1 - collision)
         
         #time_6 = time.time()
 
@@ -691,8 +758,9 @@ class PT_dataset(Dataset):
                     "coord": labels_coord.astype(np.float32),   # 학습할 위치 (t)
                     #'corlor': label_color.astype(np.float32),
                     "normal": inst_normals.astype(np.float32), # 학습할 방향 (Rotated Normal)
-                    "seal_score": inst_seal_score.astype(np.float32),   # 정답 점수
-                    "wrench_score": inst_wrench_score.astype(np.float32)
+                    "seal_score": inst_seal_score.astype(np.float32),   # 원본 seal 점수
+                    "wrench_score": inst_wrench_score.astype(np.float32),  # 원본 wrench 점수
+                    "collision": inst_collision.astype(np.float32)  # ✅ Collision 정보 (최종 점수 계산 시 사용)
                 }
         time_9 = time.time()
         ###full visualization
@@ -859,6 +927,22 @@ class PT_dataset(Dataset):
         suctionness = np.load(self.suctionnesspath[index])
         seal_score = suctionness['seal_score']
         
+        # ✅ Collision 정보 로드 (학습 단계와 동일)
+        if 'collision' in suctionness.keys():
+            collision = suctionness['collision']
+            if len(collision.shape) == 3:
+                collision = collision.reshape(-1, collision.shape[-1])[:, 0] if collision.shape[-1] > 0 else collision.reshape(-1)
+            elif len(collision.shape) == 2:
+                collision = collision.flatten()
+        else:
+            # Collision 정보가 없으면 모두 False로 설정
+            if len(seal_score.shape) == 3:
+                collision = np.zeros(seal_score.shape[0] * seal_score.shape[1], dtype=bool)
+            elif len(seal_score.shape) == 2:
+                collision = np.zeros(seal_score.shape[0], dtype=bool)
+            else:
+                collision = np.zeros(seal_score.shape[0], dtype=bool)
+        
         try:
             obj_idxs = meta['cls_indexes'].flatten().astype(np.int32)
             poses = meta['poses']
@@ -923,16 +1007,14 @@ class PT_dataset(Dataset):
         
         # ✅ seal_score도 마스킹 적용 (학습 단계와 동일)
         if len(seal_score.shape) == 3 and seal_score.shape[:2] == (H, W):
-            # (H, W, 1) 형태
             seal_score = seal_score.reshape(-1, seal_score.shape[-1])[mask]
         elif len(seal_score.shape) == 2:
-            # (N, 1) 또는 (H*W, 1) 형태
             if seal_score.shape[0] == H * W:
                 seal_score_reshaped = seal_score.reshape(H, W, seal_score.shape[1])
                 seal_score = seal_score_reshaped[mask]
             elif seal_score.shape[0] == mask.sum():
                 # seal_score가 이미 mask가 적용된 상태
-                pass  # 그대로 사용
+                pass
             else:
                 # 예외 처리
                 if seal_score.shape[0] > mask.sum():
@@ -941,13 +1023,12 @@ class PT_dataset(Dataset):
                     padding = np.zeros((mask.sum() - seal_score.shape[0], seal_score.shape[1]), dtype=seal_score.dtype)
                     seal_score = np.concatenate([seal_score, padding], axis=0)
         elif len(seal_score.shape) == 1:
-            # (N,) 형태
             if seal_score.shape[0] == H * W:
                 seal_score_reshaped = seal_score.reshape(H, W)
                 seal_score = seal_score_reshaped[mask]
             elif seal_score.shape[0] == mask.sum():
                 # seal_score가 이미 mask가 적용된 상태
-                pass  # 그대로 사용
+                pass
             else:
                 # 예외 처리
                 if seal_score.shape[0] > mask.sum():
@@ -957,6 +1038,25 @@ class PT_dataset(Dataset):
                     seal_score = np.concatenate([seal_score, padding])
         else:
             raise ValueError(f"Unexpected seal_score shape: {seal_score.shape}")
+        
+        # ✅ Collision 정보도 마스킹 적용 (test_inference)
+        if len(collision.shape) == 2 and collision.shape[:2] == (H, W):
+            collision = collision.reshape(-1)[mask]
+        elif len(collision.shape) == 1:
+            if collision.shape[0] == H * W:
+                collision = collision.reshape(H, W)[mask]
+            elif collision.shape[0] == mask.sum():
+                # collision이 이미 mask가 적용된 상태
+                pass
+            else:
+                # 예외 처리
+                if collision.shape[0] > mask.sum():
+                    collision = collision[:mask.sum()]
+                else:
+                    padding = np.zeros(mask.sum() - collision.shape[0], dtype=collision.dtype)
+                    collision = np.concatenate([collision, padding])
+        else:
+            collision = np.zeros(mask.sum(), dtype=bool)
         
         # Process each object instance
         label_pick_point = []
@@ -1020,9 +1120,10 @@ class PT_dataset(Dataset):
             inst_color = color_masked[inst_mask][idxs]
             inst_normals = normal_masked[inst_mask][idxs]
             inst_seal_score = seal_score[inst_mask][idxs]
-
-
             inst_seal_score = inst_seal_score[:, 0]
+            
+            # ✅ Collision 정보도 샘플링
+            inst_collision = collision[inst_mask][idxs]
 
             obj_pose = np.transpose(poses, (2, 0, 1))[index]
             # if self.augment:
@@ -1062,8 +1163,9 @@ class PT_dataset(Dataset):
                         "coord": labels_coord.astype(np.float32),   # 학습할 위치 (t)
                         #'corlor': label_color.astype(np.float32),
                         "normal": inst_normals.astype(np.float32), # 학습할 방향 (Rotated Normal)
-                        "seal_score": inst_seal_score.astype(np.float32),   # 정답 점수
-                        "wrench_score": inst_wrench_score.astype(np.float32)
+                        "seal_score": inst_seal_score.astype(np.float32),   # 원본 seal 점수
+                        "wrench_score": inst_wrench_score.astype(np.float32),  # 원본 wrench 점수
+                        "collision": inst_collision.astype(np.float32)  # ✅ Collision 정보 (GT 점수 계산 시 사용)
                     }
             samples.append((
                 {"scene": scene_data_dict, "target": target_data_dict},

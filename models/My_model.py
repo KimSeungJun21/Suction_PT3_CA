@@ -66,6 +66,37 @@ class PTCrossATT(nn.Module):
             nn.Linear(128, 1),
             nn.Sigmoid()  # 출력값을 0~1 사이의 점수(Success Score)로 제한
         )
+        
+        # ✅ 2단계: Collision Head 추가
+        # Collision Head: 충돌 확률과 Context 추출
+        self.collision_head = nn.Sequential(
+            nn.Linear(hidden_dim, 128),
+            nn.ReLU(),
+            nn.Linear(128, hidden_dim),  # Collision Context (N-D)
+            nn.ReLU()
+        )
+        
+        # Collision Logit 출력 (1-D)
+        self.collision_logit = nn.Sequential(
+            nn.Linear(hidden_dim, 64),
+            nn.ReLU(),
+            nn.Linear(64, 1)
+        )
+        
+        # ✅ Context Fusion: Collision Context와 원래 특징 융합
+        self.context_fusion = nn.Sequential(
+            nn.Linear(hidden_dim * 2, hidden_dim),  # [refined_feat; collision_context]
+            nn.LayerNorm(hidden_dim),
+            nn.ReLU()
+        )
+        
+        # ✅ 최종 Score Head (Collision Context 반영)
+        self.final_score_head = nn.Sequential(
+            nn.Linear(hidden_dim, 128),
+            nn.ReLU(),
+            nn.Linear(128, 1),
+            nn.Sigmoid()
+        )
 
     
     def forward(self, input_dict, pick_feature):
@@ -114,7 +145,19 @@ class PTCrossATT(nn.Module):
         fused_feat = torch.cat([attn_output, pick_emb], dim=-1) 
         refined_feat = self.post_attn_fusion(fused_feat)
 
-        # 단일 점수(Pick Success Score) 출력 [cite: 19]
-        score = self.score_head(refined_feat) 
+        # ✅ 2단계: Collision Head로 충돌 정보 추출
+        collision_context = self.collision_head(refined_feat)  # (B, N_picks, hidden_dim)
+        collision_logit = self.collision_logit(collision_context)  # (B, N_picks, 1)
         
-        return score # (B, N_picks, 1)
+        # ✅ Gated Fusion: 충돌 확률을 사용하여 점수를 직접 억제
+        # Raw score는 기하학적 형상만 보고 낸 점수 (refined_feat 사용)
+        raw_score = self.final_score_head(refined_feat)  # (B, N_picks, 1) - 이미 Sigmoid 적용됨
+        
+        # 충돌 확률 계산
+        collision_prob = torch.sigmoid(collision_logit)  # (B, N_picks, 1)
+        
+        # Gated Fusion: 충돌 확률이 높을수록 최종 점수를 0으로 강제 수렴시킴
+        final_score = raw_score * (1.0 - collision_prob)  # (B, N_picks, 1)
+        
+        # ✅ Collision 정보도 함께 반환 (손실 함수에서 사용)
+        return final_score, collision_logit  # (B, N_picks, 1), (B, N_picks, 1)
