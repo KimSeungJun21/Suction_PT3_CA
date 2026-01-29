@@ -1,0 +1,80 @@
+************************************************************ | 10:24:15 |
+
+Train Epoch: 0 / iter.0
+epoch loss 0.8591112494468689
+epoch accuracy 0.40625
+************************************************************ | 10:27: 0 |
+
+Train Epoch: 0 / iter.10
+epoch loss 0.8287473917007446
+epoch accuracy 0.53125
+************************************************************ | 10:28:25 |
+
+Train Epoch: 0 / iter.20
+epoch loss 0.800665557384491
+epoch accuracy 0.511904776096344
+Traceback (most recent call last):
+  File "/home/kimseungjun/task/PointTransformer/My_point_transformer/trainer/trainer.py", line 393, in <module>
+    train_loop()
+  File "/home/kimseungjun/task/PointTransformer/My_point_transformer/trainer/trainer.py", line 261, in train_loop
+    for i, (batch) in enumerate(train_data_loader):
+  File "/home/kimseungjun/anaconda3/envs/My_PT/lib/python3.10/site-packages/torch/utils/data/dataloader.py", line 701, in __next__
+    data = self._next_data()
+  File "/home/kimseungjun/anaconda3/envs/My_PT/lib/python3.10/site-packages/torch/utils/data/dataloader.py", line 1445, in _next_data
+    return self._process_data(data)
+  File "/home/kimseungjun/anaconda3/envs/My_PT/lib/python3.10/site-packages/torch/utils/data/dataloader.py", line 1491, in _process_data
+    data.reraise()
+  File "/home/kimseungjun/anaconda3/envs/My_PT/lib/python3.10/site-packages/torch/_utils.py", line 715, in reraise
+    raise exception
+ValueError: Caught ValueError in DataLoader worker process 1.
+Original Traceback (most recent call last):
+  File "/home/kimseungjun/anaconda3/envs/My_PT/lib/python3.10/site-packages/torch/utils/data/_utils/worker.py", line 351, in _worker_loop
+    data = fetcher.fetch(index)  # type: ignore[possibly-undefined]
+  File "/home/kimseungjun/anaconda3/envs/My_PT/lib/python3.10/site-packages/torch/utils/data/_utils/fetch.py", line 50, in fetch
+    data = self.dataset.__getitems__(possibly_batched_index)
+  File "/home/kimseungjun/anaconda3/envs/My_PT/lib/python3.10/site-packages/torch/utils/data/dataset.py", line 420, in __getitems__
+    return [self.dataset[self.indices[idx]] for idx in indices]
+  File "/home/kimseungjun/anaconda3/envs/My_PT/lib/python3.10/site-packages/torch/utils/data/dataset.py", line 420, in <listcomp>
+    return [self.dataset[self.indices[idx]] for idx in indices]
+  File "/home/kimseungjun/task/PointTransformer/My_point_transformer/model_utils/data_loader.py", line 205, in __getitem__
+    return self._get_item(index)
+  File "/home/kimseungjun/task/PointTransformer/My_point_transformer/model_utils/data_loader.py", line 209, in _get_item
+    datas = torch.load(fn, map_location="cuda:0")
+  File "/home/kimseungjun/anaconda3/envs/My_PT/lib/python3.10/site-packages/torch/serialization.py", line 1360, in load
+    return _load(
+  File "/home/kimseungjun/anaconda3/envs/My_PT/lib/python3.10/site-packages/torch/serialization.py", line 1848, in _load
+    result = unpickler.load()
+ValueError: buffer size does not match array size
+
+Traceback (most recent call last):
+  File "/home/kimseungjun/task/PointTransformer/My_point_transformer/trainer/trainer.py", line 393, in <module>
+    train_loop()
+  File "/home/kimseungjun/task/PointTransformer/My_point_transformer/trainer/trainer.py", line 261, in train_loop
+    for i, (batch) in enumerate(train_data_loader):
+  File "/home/kimseungjun/anaconda3/envs/My_PT/lib/python3.10/site-packages/torch/utils/data/dataloader.py", line 701, in __next__
+    data = self._next_data()
+  File "/home/kimseungjun/anaconda3/envs/My_PT/lib/python3.10/site-packages/torch/utils/data/dataloader.py", line 1445, in _next_data
+    return self._process_data(data)
+  File "/home/kimseungjun/anaconda3/envs/My_PT/lib/python3.10/site-packages/torch/utils/data/dataloader.py", line 1491, in _process_data
+    data.reraise()
+  File "/home/kimseungjun/anaconda3/envs/My_PT/lib/python3.10/site-packages/torch/_utils.py", line 715, in reraise
+    raise exception
+ValueError: Caught ValueError in DataLoader worker process 1.
+Original Traceback (most recent call last):
+  File "/home/kimseungjun/anaconda3/envs/My_PT/lib/python3.10/site-packages/torch/utils/data/_utils/worker.py", line 351, in _worker_loop
+    data = fetcher.fetch(index)  # type: ignore[possibly-undefined]
+  File "/home/kimseungjun/anaconda3/envs/My_PT/lib/python3.10/site-packages/torch/utils/data/_utils/fetch.py", line 50, in fetch
+    data = self.dataset.__getitems__(possibly_batched_index)
+  File "/home/kimseungjun/anaconda3/envs/My_PT/lib/python3.10/site-packages/torch/utils/data/dataset.py", line 420, in __getitems__
+    return [self.dataset[self.indices[idx]] for idx in indices]
+  File "/home/kimseungjun/anaconda3/envs/My_PT/lib/python3.10/site-packages/torch/utils/data/dataset.py", line 420, in <listcomp>
+    return [self.dataset[self.indices[idx]] for idx in indices]
+  File "/home/kimseungjun/task/PointTransformer/My_point_transformer/model_utils/data_loader.py", line 205, in __getitem__
+    return self._get_item(index)
+  File "/home/kimseungjun/task/PointTransformer/My_point_transformer/model_utils/data_loader.py", line 209, in _get_item
+    datas = torch.load(fn, map_location="cuda:0")
+  File "/home/kimseungjun/anaconda3/envs/My_PT/lib/python3.10/site-packages/torch/serialization.py", line 1360, in load
+    return _load(
+  File "/home/kimseungjun/anaconda3/envs/My_PT/lib/python3.10/site-packages/torch/serialization.py", line 1848, in _load
+    result = unpickler.load()
+ValueError: buffer size does not match array size

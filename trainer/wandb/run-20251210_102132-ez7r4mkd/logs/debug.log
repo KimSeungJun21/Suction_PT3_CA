@@ -1,0 +1,23 @@
+2025-12-10 10:21:32,097 INFO    MainThread:1406989 [wandb_setup.py:_flush():80] Current SDK version is 0.23.1
+2025-12-10 10:21:32,097 INFO    MainThread:1406989 [wandb_setup.py:_flush():80] Configure stats pid to 1406989
+2025-12-10 10:21:32,097 INFO    MainThread:1406989 [wandb_setup.py:_flush():80] Loading settings from /home/kimseungjun/.config/wandb/settings
+2025-12-10 10:21:32,097 INFO    MainThread:1406989 [wandb_setup.py:_flush():80] Loading settings from /home/kimseungjun/task/PointTransformer/My_point_transformer/trainer/wandb/settings
+2025-12-10 10:21:32,097 INFO    MainThread:1406989 [wandb_setup.py:_flush():80] Loading settings from environment variables
+2025-12-10 10:21:32,097 INFO    MainThread:1406989 [wandb_init.py:setup_run_log_directory():714] Logging user logs to /home/kimseungjun/task/PointTransformer/My_point_transformer/trainer/wandb/run-20251210_102132-ez7r4mkd/logs/debug.log
+2025-12-10 10:21:32,097 INFO    MainThread:1406989 [wandb_init.py:setup_run_log_directory():715] Logging internal logs to /home/kimseungjun/task/PointTransformer/My_point_transformer/trainer/wandb/run-20251210_102132-ez7r4mkd/logs/debug-internal.log
+2025-12-10 10:21:32,097 INFO    MainThread:1406989 [wandb_init.py:init():841] calling init triggers
+2025-12-10 10:21:32,097 INFO    MainThread:1406989 [wandb_init.py:init():846] wandb.init called with sweep_config: {}
+config: {'data_dir': '/home/kimseungjun/datasets/My_PT_data/PT_data', 'batch_size': 128, 'epochs': 30, 'learning_rate': 0.0001, 'weight_decay': 0.0001, 'pos_weight': 1.0, 'patience': 50, 'val_ratio': 0.2, 'seed': 22, '_wandb': {}}
+2025-12-10 10:21:32,097 INFO    MainThread:1406989 [wandb_init.py:init():889] starting backend
+2025-12-10 10:21:32,336 INFO    MainThread:1406989 [wandb_init.py:init():892] sending inform_init request
+2025-12-10 10:21:32,342 INFO    MainThread:1406989 [wandb_init.py:init():900] backend started and connected
+2025-12-10 10:21:32,342 INFO    MainThread:1406989 [wandb_init.py:init():970] updated telemetry
+2025-12-10 10:21:32,343 INFO    MainThread:1406989 [wandb_init.py:init():994] communicating run to backend with 90.0 second timeout
+2025-12-10 10:21:33,376 INFO    MainThread:1406989 [wandb_init.py:init():1041] starting run threads in backend
+2025-12-10 10:21:33,488 INFO    MainThread:1406989 [wandb_run.py:_console_start():2521] atexit reg
+2025-12-10 10:21:33,488 INFO    MainThread:1406989 [wandb_run.py:_redirect():2369] redirect: wrap_raw
+2025-12-10 10:21:33,488 INFO    MainThread:1406989 [wandb_run.py:_redirect():2438] Wrapping output streams.
+2025-12-10 10:21:33,488 INFO    MainThread:1406989 [wandb_run.py:_redirect():2461] Redirects installed.
+2025-12-10 10:21:33,492 INFO    MainThread:1406989 [wandb_init.py:init():1081] run started, returning control to user process
+2025-12-10 10:30:08,816 INFO    wandb-AsyncioManager-main:1406989 [service_client.py:_forward_responses():80] Reached EOF.
+2025-12-10 10:30:08,823 INFO    wandb-AsyncioManager-main:1406989 [mailbox.py:close():137] Closing mailbox, abandoning 1 handles.
