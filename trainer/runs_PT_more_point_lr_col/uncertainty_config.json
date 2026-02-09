@@ -1,0 +1,6 @@
+{
+  "u_min": 5.52455503566307e-07,
+  "u_max": 0.141357854306698,
+  "computed_from": "test_seen",
+  "description": "Uncertainty normalization values (1% and 99% percentiles)"
+}
