@@ -1,0 +1,16 @@
+# Weights and Models
+*.pth
+*.pt
+*.ckpt
+*.bin
+weights/
+checkpoints/
+
+# WandB (Weights & Biases)
+wandb/
+.wandb
+
+# Python logs & cache
+__pycache__/
+*.log
+.DS_Store
