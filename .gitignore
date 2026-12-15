@@ -11,11 +11,17 @@ checkpoints/
 # Generated experiment outputs and logs
 wandb/
 *.wandb
-/experiment/
+/experiment/seungjun_test/filter_eval/
+/experiment/seungjun_test/risk_data/
+/experiment/seungjun_test/uncertainty_analysis/
+/seungjun_test/result/
 /results/
+/log/
 *.log
 /scalene-profile.json
 
-# Python bytecode
+# Python and Numba caches
 __pycache__/
 *.py[cod]
+*.nbc
+*.nbi

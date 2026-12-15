@@ -35,7 +35,7 @@ from functools import partial
 #from pointcept.datasets.transform import Compose, TRANSFORMS
 
 from utils.logger import get_root_logger
-
+import open3d as o3d
 import os
 from PIL import Image
 import scipy.io as scio
@@ -161,70 +161,6 @@ def transform_point_cloud(cloud, transform, format='4x4'):
         cloud_transformed = np.dot(transform, cloud_.T).T
         cloud_transformed = cloud_transformed[:, :3]
     return cloud_transformed
-
-# def visualize_transform_step(scene_coord, target_coord, pick_coord, title="Point Cloud"):
-#     """
-#     Scene은 회색, Target은 파란색, Pick(라벨)은 빨간색으로 렌더링합니다.
-#     """
-#     # 1. Scene (배경): 옅은 회색
-#     pcd_scene = o3d.geometry.PointCloud()
-#     pcd_scene.points = o3d.utility.Vector3dVector(scene_coord)
-#     pcd_scene.paint_uniform_color([0.8, 0.8, 0.8])
-
-#     # 2. Target (물체): 파란색
-#     pcd_target = o3d.geometry.PointCloud()
-#     if len(target_coord) > 0:
-#         pcd_target.points = o3d.utility.Vector3dVector(target_coord)
-#         pcd_target.paint_uniform_color([0.0, 0.5, 1.0])
-
-#     # 3. Pick (흡착 포인트): 빨간색 (눈에 잘 띄게)
-#     pcd_pick = o3d.geometry.PointCloud()
-#     if len(pick_coord) > 0:
-#         pcd_pick.points = o3d.utility.Vector3dVector(pick_coord)
-#         pcd_pick.paint_uniform_color([1.0, 0.0, 0.0])
-
-#     print(f"[{title}] 창을 닫아야 다음 코드가 진행됩니다.")
-#     o3d.visualization.draw_geometries([pcd_scene, pcd_target, pcd_pick], window_name=title)
-
-def visualize_transform_step(scene_coord, target_coord, pick_coord, title="Point Cloud"):
-    """
-    Scene은 회색, Target은 파란색, Pick(라벨)은 빨간색으로 렌더링합니다.
-    (OpenCV 좌표계를 보기 편하게 X축 기준 180도 회전시켜서 보여줍니다.)
-    """
-    # 🌟 시각화 전용 뒤집기 행렬 (Y, Z축 반전)
-    flip_mat = np.array([[1, 0, 0],
-                         [0, -1, 0],
-                         [0, 0, -1]], dtype=np.float32)
-
-    # 1. Scene (배경): 옅은 회색
-    pcd_scene = o3d.geometry.PointCloud()
-    if len(scene_coord) > 0:
-        # 시각화할 때만 flip_mat을 곱해줍니다
-        flipped_scene = np.dot(scene_coord, flip_mat.T)
-        pcd_scene.points = o3d.utility.Vector3dVector(flipped_scene)
-        pcd_scene.paint_uniform_color([0.8, 0.8, 0.8])
-
-    # 2. Target (물체): 파란색
-    pcd_target = o3d.geometry.PointCloud()
-    if len(target_coord) > 0:
-        flipped_target = np.dot(target_coord, flip_mat.T)
-        pcd_target.points = o3d.utility.Vector3dVector(flipped_target)
-        pcd_target.paint_uniform_color([0.0, 0.5, 1.0])
-
-    # 3. Pick (흡착 포인트): 빨간색 (눈에 잘 띄게)
-    pcd_pick = o3d.geometry.PointCloud()
-    if len(pick_coord) > 0:
-        flipped_pick = np.dot(pick_coord, flip_mat.T)
-        pcd_pick.points = o3d.utility.Vector3dVector(flipped_pick)
-        pcd_pick.paint_uniform_color([1.0, 0.0, 0.0])
-
-    print(f"[{title}] 창을 닫아야 다음 코드가 진행됩니다.")
-    
-    # 코디네이트 프레임(XYZ 축) 추가: 빨강(X), 초록(Y), 파랑(Z)
-    coord_frame = o3d.geometry.TriangleMesh.create_coordinate_frame(size=0.1, origin=[0, 0, 0])
-    
-    o3d.visualization.draw_geometries([pcd_scene, pcd_target, pcd_pick, coord_frame], window_name=title)
-
 
 k = 15.6
 g = 9.8
@@ -472,7 +408,7 @@ class PT_dataset(Dataset):
                 mode=split,
                 return_grid_coord=True,
                 keys=tuple(sample_keys),)
-        self.spherecrop = SphereCrop(point_max=6000, mode="random")
+        self.spherecrop = SphereCrop(point_max=15000, mode="random")
         #self.centershiftgrid = CenterShiftGrid()
         self.CenterShift2 = CenterShift(apply_z=False)
         self.normalizecolors=NormalizeColor()
@@ -488,6 +424,9 @@ class PT_dataset(Dataset):
         self.randomsrotate_z = RandomRotate(angle=[-0.02, 0.02], axis="y", p=0.5)
         self.randomscale = RandomScale(scale=[0.95, 1.05])
         self.randomjitter = RandomJitter(sigma=0.005, clip=0.02)
+
+        ####self.error_file
+        self.error_file = []
 
 
     def __len__(self):
@@ -505,10 +444,10 @@ class PT_dataset(Dataset):
             # [수정] ValueError -> Exception (모든 에러를 다 잡도록 변경)
             except Exception as e:
                 # [로그 출력] 어떤 에러인지, 몇 번 인덱스인지 확인용 (필요 없으면 주석)
-                # print(f"[Warning] Skipping index {index} due to error: {e}")
-                # bad_scene, bad_ann, _ = self.data_list[index]
-                # print(f"🚨 Corrupted Data! Scene: {bad_scene}, Ann: {bad_ann}")
-                # print(f"Error: {e}")
+                print(f"[Warning] Skipping index {index} due to error: {e}")
+                bad_scene, bad_ann, _ = self.data_list[index]
+                print(f"🚨 Corrupted Data! Scene: {bad_scene}, Ann: {bad_ann}")
+                print(f"Error: {e}")
                 # 현재 인덱스가 불량(파일 깨짐 등)하므로, 전체 데이터셋 중 랜덤한 다른 인덱스로 교체
                 index = np.random.randint(0, len(self.depthpath))
         
@@ -527,10 +466,7 @@ class PT_dataset(Dataset):
     #@profile
     # @profile
     def _get_item(self, index):
-        t_start = time.time()
-
         # 1. 파일 로드 구간
-        t0 = time.time()
         color = self._imread_or_fail(self.colorpath[index], cv2.IMREAD_UNCHANGED)
         color = cv2.cvtColor(color, cv2.COLOR_BGR2RGB)
         color = color.astype(np.float32)
@@ -544,14 +480,9 @@ class PT_dataset(Dataset):
         normal = np.load(self.normalpath[index])
         suctionness = np.load(self.suctionnesspath[index])
         seal_score = suctionness['seal_score']
-        t_load = time.time() - t0
 
         # 2. 전처리 및 카메라 정보 준비
-        t0 = time.time()
-        t_prep_start = time.time()
-
         # 1. Collision 및 기본 변수 세팅
-        t_sub = time.time()
         if 'collision' in suctionness.keys():
             collision = suctionness['collision']
             if len(collision.shape) == 3:
@@ -565,7 +496,6 @@ class PT_dataset(Dataset):
                 collision = np.zeros(seal_score.shape[0], dtype=bool)
             else:
                 collision = np.zeros(seal_score.shape[0], dtype=bool)
-        t_collision = time.time() - t_sub
 
         # 2. Meta 데이터 추출
         t_sub = time.time()
@@ -576,42 +506,30 @@ class PT_dataset(Dataset):
             factor_depth = meta['factor_depth']
         except Exception as e:
             print(repr(e), scene)
-        t_meta = time.time() - t_sub
 
         # 3. Point Cloud 생성 (병목 1순위 의심)
-        t_sub = time.time()
         camera = CameraInfo(1280.0, 720.0, intrinsic[0][0], intrinsic[1][1], intrinsic[0][2], intrinsic[1][2], factor_depth)
         cloud = create_point_cloud_from_depth_image(depth, camera, organized=True)
         H, W = cloud.shape[:2]
-        t_pcd_create = time.time() - t_sub
         
         # 4. 포즈 파일 로드 (I/O 병목 의심)
-        t_sub = time.time()
         depth_mask = (depth > 0)
         if self.remove_outlier:
             camera_poses = np.load(os.path.join(self.root, 'scenes', scene, self.camera, 'camera_poses.npy'))
             align_mat = np.load(os.path.join(self.root, 'scenes', scene, self.camera, 'cam0_wrt_table.npy'))
             camera_pose = np.dot(align_mat, camera_poses[self.frameid[index]])
-            t_pose_load = time.time() - t_sub
 
             # 5. Workspace 마스크 생성 (병목 2순위 의심)
             t_sub = time.time()
             workspace_mask = get_workspace_mask(cloud, seg, trans=camera_pose, outlier=0.02)
             mask = (depth_mask & workspace_mask)
-            t_work_mask = time.time() - t_sub
         else:
             t_pose_load = 0.0
             t_work_mask = 0.0
             mask = depth_mask
             
-        t_prep_total = time.time() - t_prep_start
-
-        # if index % 10 == 0:
-        #     print(f"  [Prep Detail] Col: {t_collision:.4f}s | Meta: {t_meta:.4f}s | PCD_Gen: {t_pcd_create:.4f}s | PoseLoad: {t_pose_load:.4f}s | WorkMask: {t_work_mask:.4f}s | Total Prep: {t_prep_total:.4f}s")
-        t_prep = time.time() - t0
 
         # 3. 마스킹 및 유효성 필터링
-        t0 = time.time()
         cloud_masked = cloud[mask]
         color_masked = color[mask]
         seg_masked = seg[mask]
@@ -635,10 +553,8 @@ class PT_dataset(Dataset):
                 collision = collision[:valid_mask.sum()] if collision.shape[0] >= valid_mask.sum() else np.pad(collision, (0, valid_mask.sum() - collision.shape[0]), constant_values=False)
         else:
             collision = np.zeros(valid_mask.sum(), dtype=bool)
-        t_masking = time.time() - t0
 
         # 4. 객체 선택 및 랜덤 샘플링 (단순화됨)
-        t0 = time.time()
         while 1:
             choose_idx = np.random.choice(np.arange(len(obj_idxs)))
             inst_mask = seg_masked == obj_idxs[choose_idx]
@@ -652,24 +568,18 @@ class PT_dataset(Dataset):
             idxs1 = np.arange(inst_mask_len)
             idxs2 = np.random.choice(inst_mask_len, self.num_points - inst_mask_len, replace=True)
             idxs = np.concatenate([idxs1, idxs2], axis=0)
-        t_sampling = time.time() - t0
 
         # 5. 후처리 및 Wrench 계산
-        t0 = time.time()
 # 5. 후처리 및 Wrench 계산 상세 분석
-        t_post_start = time.time()
 
         # 5-1. Surrounding Mask 생성 (가장 의심되는 구간)
-        t_sub = time.time()
         target_sur_mask = get_target_surrounding_mask(
             cloud=cloud, seg=seg, obj_id=obj_idxs[choose_idx], 
             trans=camera_pose, outlier=self.outlier
         )
         target_sur_mask = target_sur_mask[mask][valid_mask]
-        t_sur_mask = time.time() - t_sub
 
         # 5-2. 기본 인덱싱
-        t_sub = time.time()
         inst_cloud = cloud_masked[inst_mask][idxs]
         #inst_color = color_masked[inst_mask][idxs]
         inst_normals = normal_masked[inst_mask][idxs]
@@ -679,10 +589,8 @@ class PT_dataset(Dataset):
         target_object_pcd = cloud_masked[inst_mask]
         target_object_color = color_masked[inst_mask]
         target_object_normal = normal_masked[inst_mask]
-        t_indexing = time.time() - t_sub
 
         # 5-3. Target Object Outlier 제거 (Percentile 연산 포함)
-        t_sub = time.time()
         if len(target_object_pcd) > 0:
             center = target_object_pcd.mean(axis=0)
             target_dist = np.linalg.norm(target_object_pcd - center, axis=1)
@@ -692,30 +600,17 @@ class PT_dataset(Dataset):
                 target_object_pcd = target_object_pcd[mask_outlier]
                 target_object_color = target_object_color[mask_outlier]
                 target_object_normal = target_object_normal[mask_outlier]
-        t_outlier = time.time() - t_sub
 
         # 5-4. Wrench Score 계산 (핵심 물리 연산)
-        t_sub = time.time()
         obj_pose = np.transpose(poses, (2, 0, 1))[choose_idx]
         inst_wrench_score = self.get_wrench_score(inst_cloud, inst_normals, obj_pose, camera_pose)
-        t_wrench = time.time() - t_sub
 
         # 5-5. Surrounding Data 추출
-        t_sub = time.time()
         cloud_sur  = cloud_masked[target_sur_mask]
         color_sur  = color_masked[target_sur_mask]
         normal_sur = normal_masked[target_sur_mask]
-        t_sur_extract = time.time() - t_sub
-
-        t_post = time.time() - t_post_start
-
-        # 상세 로그 출력 (마찬가지로 10개마다)
-        # if index % 10 == 0:
-        #     print(f"  [Post Detail] SurMask: {t_sur_mask:.3f}s | Indexing: {t_indexing:.3f}s | Outlier: {t_outlier:.3f}s | Wrench: {t_wrench:.3f}s | SurExtract: {t_sur_extract:.3f}s")
-        t_post = time.time() - t0
 
         # 6. Transform 및 데이터 구성
-        t0 = time.time()
         raw_scene_data_dict = {"coord": cloud_sur.astype(np.float32), "normal": normal_sur.astype(np.float32), "color": color_sur.astype(np.float32)}
         raw_target_data_dict = {"coord": target_object_pcd.astype(np.float32), "normal": target_object_normal.astype(np.float32), "color": target_object_color.astype(np.float32)}
         raw_query_data_dict = {
@@ -726,40 +621,7 @@ class PT_dataset(Dataset):
             "collision": inst_collision.astype(np.float32)
         }
         
-        # #scene_data_dict, target_data_dict, query_data_dict = self.transform(scene_input=raw_scene_data_dict, target_input=raw_target_data_dict, pick_input=raw_query_data_dict)
-        # visualize_transform_step(
-        #     raw_scene_data_dict["coord"], 
-        #     raw_target_data_dict["coord"], 
-        #     raw_query_data_dict["coord"], 
-        #     title="BEFORE Transform (Original)"
-        # )
-
-        # ---------------------------------------------------------
-        # 변환 실행 (Augmentation & Center Shift 등)
-        # ---------------------------------------------------------
-        scene_data_dict, target_data_dict, query_data_dict = self.transform(
-            scene_input=raw_scene_data_dict, 
-            target_input=raw_target_data_dict, 
-            pick_input=raw_query_data_dict,
-            mode='train' # train 모드여야 Augmentation이 켜짐
-        )
-
-        # # ---------------------------------------------------------
-        # # 🌟 [시각화 2] Transform 적용 후 (Shift 및 Augmentation 적용됨)
-        # # ---------------------------------------------------------
-        # # 주의: totensor가 적용되어 있다면 .numpy()로 변환해서 확인
-        # vis_scene_coord = scene_data_dict["coord"].numpy() if hasattr(scene_data_dict["coord"], 'numpy') else scene_data_dict["coord"]
-        # vis_target_coord = target_data_dict["coord"].numpy() if hasattr(target_data_dict["coord"], 'numpy') else target_data_dict["coord"]
-        # vis_pick_coord = query_data_dict["coord"].numpy() if hasattr(query_data_dict["coord"], 'numpy') else query_data_dict["coord"]
-        
-        # visualize_transform_step(
-        #     vis_scene_coord, 
-        #     vis_target_coord, 
-        #     vis_pick_coord, 
-        #     title="AFTER Transform (Augmented & Shifted)"
-        # )
-        # if index % 10 == 0:
-        #     print(f"\n[Timer Index {index}] Load: {t_load:.3f}s | Prep: {t_prep:.3f}s | Mask: {t_masking:.3f}s | Sample: {t_sampling:.3f}s | Post: {t_post:.3f}s | Trans: {t_trans:.3f}s | Total: {t_total:.3f}s")
+        scene_data_dict, target_data_dict, query_data_dict = self.transform(scene_input=raw_scene_data_dict, target_input=raw_target_data_dict, pick_input=raw_query_data_dict)
 
         return {"scene": scene_data_dict, "target": target_data_dict}, query_data_dict
     
@@ -805,6 +667,7 @@ class PT_dataset(Dataset):
 
     #     return data_dict, target_data_dict, pick_input
 
+#@profile
     def transform(self, scene_input, target_input, pick_input, mode='train'):
         sample_keys = ["coord", "normal"]
         if self.use_color:
@@ -815,7 +678,7 @@ class PT_dataset(Dataset):
         target_input["coord"] -= shift1
         pick_input["coord"] -= shift1
 
-        # ==========================================================
+        # # ==========================================================
         # # 🌟 [여기서부터 새로 추가되는 Data Augmentation 구간] 🌟
         # if mode == 'train':
         #     # (1) 랜덤 Z축 회전 (바닥과 수평하게 돌리기)
@@ -837,23 +700,25 @@ class PT_dataset(Dataset):
         #             target_input["normal"] = np.dot(target_input["normal"], rot_mat.T)
         #         if "normal" in pick_input:
         #             pick_input["normal"] = np.dot(pick_input["normal"], rot_mat.T)
+
+        #     # (2) 랜덤 스케일링 (물체 크기 미세 조정)
         #     if np.random.rand() > 0.5:
-        #         # 좌표의 X값 부호 반전
-        #         data_dict["coord"][:, 0] = -data_dict["coord"][:, 0]
-        #         target_input["coord"][:, 0] = -target_input["coord"][:, 0]
-        #         pick_input["coord"][:, 0] = -pick_input["coord"][:, 0]
+        #         scale = np.random.uniform(0.95, 1.05)
+        #         data_dict["coord"] *= scale
+        #         target_input["coord"] *= scale
+        #         pick_input["coord"] *= scale
                 
-        #         # 법선 벡터의 X값 부호 반전 (좌우가 뒤집히면 표면 방향도 뒤집힘!)
-        #         if "normal" in data_dict:
-        #             data_dict["normal"][:, 0] = -data_dict["normal"][:, 0]
-        #         if "normal" in target_input:
-        #             target_input["normal"][:, 0] = -target_input["normal"][:, 0]
-        #         if "normal" in pick_input:
-        #             pick_input["normal"][:, 0] = -pick_input["normal"][:, 0]
-
-
-        # 🌟 [Augmentation 구간 끝] 🌟
-        # ==========================================================
+        #     # (3) 랜덤 지터링 (미세 노이즈 주입 - Novel 데이터의 Uncertainty 개선 핵심!)
+        #     if np.random.rand() > 0.5:
+        #         # Scene 전체에 노이즈 주입
+        #         jitter = np.random.normal(0, 0.002, data_dict["coord"].shape).astype(np.float32)
+        #         data_dict["coord"] += np.clip(jitter, -0.01, 0.01)
+                
+        #         # Pick(Query) 포인트에도 미세한 노이즈를 주어 센서 오차에 대한 Robustness 확보
+        #         pick_jitter = np.random.normal(0, 0.002, pick_input["coord"].shape).astype(np.float32)
+        #         pick_input["coord"] += np.clip(pick_jitter, -0.01, 0.01)
+        # # 🌟 [Augmentation 구간 끝] 🌟
+        # # ==========================================================
 
         # 2. Scene 데이터 처리 파이프라인 (기존과 동일)
         data_dict = self.gridsample(data_dict)
@@ -868,7 +733,6 @@ class PT_dataset(Dataset):
         # 3. Target 데이터 처리 파이프라인 (기존과 동일)
         target_data_dict = self.gridsample(target_input)
         target_data_dict = self.spherecrop(target_data_dict)
-        #target_data_dict = target_input
         target_data_dict["coord"] -= shift2
         target_data_dict = self.totensor(target_data_dict)
         target_data_dict = self.collect(target_data_dict)
@@ -880,10 +744,12 @@ class PT_dataset(Dataset):
         if "normal" in pick_input:
             pick_input["normal"] = pick_input["normal"].astype(np.float32)
 
-
         return data_dict, target_data_dict, pick_input
 
-    def test_inference(self,input_index,ann):
+
+    def test_inference(self,input_index,ann,all_points=False):
+        # all_points=True: 물체의 모든 점을 query로 사용 (1024개 샘플링 X)
+        #                  물체마다 점 개수가 달라서 label들을 stack하지 않고 list로 반환
         find_scene_id = f'scene_0{input_index}'
         scene_index = self.sceneIds.index(find_scene_id)
 
@@ -1010,7 +876,9 @@ class PT_dataset(Dataset):
             if inst_mask_len < self.minimum_num_pt:
                 continue
             #target 물체 pcd 뽑기
-            if inst_mask_len >= num_pt:
+            if all_points:
+                idxs = np.arange(inst_mask_len)
+            elif inst_mask_len >= num_pt:
                 idxs = np.random.choice(inst_mask_len, num_pt, replace=False)
             else:
                 idxs1 = np.arange(inst_mask_len)
@@ -1063,8 +931,7 @@ class PT_dataset(Dataset):
             normal_sur = normal_masked[target_sur_mask]
             #seal_sur   = seal_score[target_sur_mask]
 
-            if len(cloud_sur) == 0: continue
-
+            
             raw_scene_data_dict = {
                 "coord": cloud_sur.astype(np.float32),
                 "normal": normal_sur.astype(np.float32), # 색상 없으면 0이나 normal 사용
@@ -1072,12 +939,12 @@ class PT_dataset(Dataset):
             }
 
             #scene_data_dict,shift1,shift2 = self.scene_transform(input=scene_data_dict)
-            
+
             target_points = np.asarray(target_object_pcd)
             target_colors = np.asarray(target_object_color)
             #target_colors = np.asarray(target_model.colors)
             target_normals = np.asarray(target_object_normal)
-
+            if len(cloud_sur) == 0: continue
             raw_target_data_dict = {
                 "coord": target_points.astype(np.float32),
                 "normal": target_normals.astype(np.float32), # 색상 없으면 0이나 normal 사용
@@ -1096,17 +963,9 @@ class PT_dataset(Dataset):
                         #"wrench_score": inst_wrench_score.astype(np.float32)
                         "collision": inst_collision.astype(np.float32)  # ✅ Collision 정보 (test_inference에서도 포함)
                     }
-            
-            scene_data_dict, target_data_dict, query_data_dict = self.transform(
-                scene_input=raw_scene_data_dict, 
-                target_input=raw_target_data_dict, 
-                pick_input=raw_query_data_dict,
-                mode='test' # train 모드여야 Augmentation이 켜짐
-            )
-            
-            # scene_data_dict,target_data_dict,query_data_dict = self.transform(scene_input=raw_scene_data_dict,
-            #                                                         target_input=raw_target_data_dict,
-            #                                                         pick_input=raw_query_data_dict)
+            scene_data_dict,target_data_dict,query_data_dict = self.transform(scene_input=raw_scene_data_dict,
+                                                                    target_input=raw_target_data_dict,
+                                                                    pick_input=raw_query_data_dict)
 
             samples.append((
                 {"scene": scene_data_dict, "target": target_data_dict},
@@ -1114,7 +973,11 @@ class PT_dataset(Dataset):
             ))
             label_pick_point.append(inst_cloud.astype(np.float32))
             label_pick_normal.append(inst_normals.astype(np.float32))
-        
+
+        if all_points:
+            # 물체별 (N_b, 3) numpy 배열 list
+            return samples, label_pick_point, label_pick_normal
+
         #batch = unified_collate_fn(samples)
                 # 리스트 → 텐서
         label_pick_point = torch.from_numpy(
@@ -1196,36 +1059,36 @@ class PT_dataset(Dataset):
         else:
             mask = depth_mask
 
-        if len(seal_score.shape) == 3 and seal_score.shape[:2] == (H, W):
-            seal_score = seal_score.reshape(-1, seal_score.shape[-1])[mask]
-        elif len(seal_score.shape) == 2:
-            if seal_score.shape[0] == H * W:
-                seal_score_reshaped = seal_score.reshape(H, W, seal_score.shape[1])
-                seal_score = seal_score_reshaped[mask]
-            elif seal_score.shape[0] == mask.sum():
-                # seal_score가 이미 mask가 적용된 상태
-                pass
-            else:
-                # 예외 처리
-                if seal_score.shape[0] > mask.sum():
-                    seal_score = seal_score[:mask.sum()]
-                else:
-                    padding = np.zeros((mask.sum() - seal_score.shape[0], seal_score.shape[1]), dtype=seal_score.dtype)
-                    seal_score = np.concatenate([seal_score, padding], axis=0)
-        elif len(seal_score.shape) == 1:
-            if seal_score.shape[0] == H * W:
-                seal_score_reshaped = seal_score.reshape(H, W)
-                seal_score = seal_score_reshaped[mask]
-            elif seal_score.shape[0] == mask.sum():
-                # seal_score가 이미 mask가 적용된 상태
-                pass
-            else:
-                # 예외 처리
-                if seal_score.shape[0] > mask.sum():
-                    seal_score = seal_score[:mask.sum()]
-                else:
-                    padding = np.zeros(mask.sum() - seal_score.shape[0], dtype=seal_score.dtype)
-                    seal_score = np.concatenate([seal_score, padding])
+        # if len(seal_score.shape) == 3 and seal_score.shape[:2] == (H, W):
+        #     seal_score = seal_score.reshape(-1, seal_score.shape[-1])[mask]
+        # elif len(seal_score.shape) == 2:
+        #     if seal_score.shape[0] == H * W:
+        #         seal_score_reshaped = seal_score.reshape(H, W, seal_score.shape[1])
+        #         seal_score = seal_score_reshaped[mask]
+        #     elif seal_score.shape[0] == mask.sum():
+        #         # seal_score가 이미 mask가 적용된 상태
+        #         pass
+        #     else:
+        #         # 예외 처리
+        #         if seal_score.shape[0] > mask.sum():
+        #             seal_score = seal_score[:mask.sum()]
+        #         else:
+        #             padding = np.zeros((mask.sum() - seal_score.shape[0], seal_score.shape[1]), dtype=seal_score.dtype)
+        #             seal_score = np.concatenate([seal_score, padding], axis=0)
+        # elif len(seal_score.shape) == 1:
+        #     if seal_score.shape[0] == H * W:
+        #         seal_score_reshaped = seal_score.reshape(H, W)
+        #         seal_score = seal_score_reshaped[mask]
+        #     elif seal_score.shape[0] == mask.sum():
+        #         # seal_score가 이미 mask가 적용된 상태
+        #         pass
+        #     else:
+        #         # 예외 처리
+        #         if seal_score.shape[0] > mask.sum():
+        #             seal_score = seal_score[:mask.sum()]
+        #         else:
+        #             padding = np.zeros(mask.sum() - seal_score.shape[0], dtype=seal_score.dtype)
+        #             seal_score = np.concatenate([seal_score, padding])
 
         cloud_masked = cloud[mask]
         color_masked = color[mask]
@@ -1259,7 +1122,9 @@ class PT_dataset(Dataset):
 
         samples = []
         seg_idxs = np.unique(seg)
-        for choose_idx, obj_idx in enumerate(obj_idxs):
+        valid_obj_idxs = [idx for idx in seg_idxs if idx != 0]
+
+        for choose_idx, obj_idx in enumerate(valid_obj_idxs):
             # if obj_idx == 0:
             #     continue
         
@@ -1333,7 +1198,8 @@ class PT_dataset(Dataset):
             #seg_sur    = seg_masked[target_sur_mask]
             normal_sur = normal_masked[target_sur_mask]
             #seal_sur   = seal_score[target_sur_mask]
-
+            
+            if len(cloud_sur) == 0: continue
             raw_scene_data_dict = {
                 "coord": cloud_sur.astype(np.float32),
                 "normal": normal_sur.astype(np.float32), # 색상 없으면 0이나 normal 사용
@@ -1402,7 +1268,7 @@ if __name__ == '__main__':
     args = parser.parse_args()
     
     
-    suction_file_path = '/home/kimseungjun/datasets/graspnet_data/suctionnet'
+    suction_file_path = '/home/seungjun/suction_dataset/suctionnet'
     #suction_file_path = '/home/kimseungjun/datasets/graspnet_data/suctionnet'
     work_path = '/home/seungjun/seungjun_ws'
     split_mode = args.mode
@@ -1420,7 +1286,7 @@ if __name__ == '__main__':
     # ⭐ 반드시 unified_collate_fn을 인자로 넣어줘야 합니다.
     train_loader = DataLoader(
         subset_data, 
-        batch_size=1,         # 1보다 큰 값도 테스트해 보세요
+        batch_size=8,         # 1보다 큰 값도 테스트해 보세요
         shuffle=False, 
         num_workers=0,
         collate_fn=unified_collate_fn  # 이 부분이 빠지면 list가 반환됩니다.

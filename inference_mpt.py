@@ -13,6 +13,9 @@ current_file_path = Path(__file__).resolve()
 path = Path(current_file_path)
 work_path = str(path.parent.parent)
 sys.path.insert(0, work_path)
+from tqdm import tqdm
+import torch.multiprocessing as mp # 🌟 이 줄 추가
+mp.set_sharing_strategy('file_system') # 🌟 이 줄 추가
 
 # Add paths for MPT model
 os.environ.pop("BOOST_ROOT", None)
@@ -71,8 +74,8 @@ parser.add_argument('--camera', default='realsense', help='camera to use [defaul
 parser.add_argument('--dump_dir', default='mpt_evidence', help='where to save')
 parser.add_argument('--gpu_id', default='0', help='GPU index')
 parser.add_argument('--checkpoint_path', default=default_path, help='path to checkpoint')
-parser.add_argument('--seg_model', default='uois', help='segmentation model [uois/uoais]')
-parser.add_argument('--dataset_root', default='/home/kimseungjun/datasets/graspnet_data/suctionnet', help='where dataset is')
+parser.add_argument('--seg_model', default='uoais', help='segmentation model [uois/uoais]')
+parser.add_argument('--dataset_root', default='/home/seungjun/My_ws/data/graspnet_data/suctionnet', help='where dataset is')
 parser.add_argument('--voxel_size', type=float, default=0.005, help='voxel size for point cloud processing')
 cfgs = parser.parse_args()
 print(cfgs)
@@ -97,7 +100,7 @@ net = PTCrossATT(hidden_dim=512, nhead=4)
 net.to(device)
 
 if os.path.exists(checkpoint_path):
-    checkpoint = torch.load(checkpoint_path, map_location=device)
+    checkpoint = torch.load(checkpoint_path, map_location=device,weights_only=False)
     if 'model_state_dict' in checkpoint:
         net.load_state_dict(checkpoint['model_state_dict'])
     elif 'state_dict' in checkpoint:
@@ -222,13 +225,40 @@ def visualization(scene_idx,anno_idx,gamma,evidence_uncertainty):
     print("Tip: [AFTER] 쪽의 상위 구간(0.9-1.0) Avg Unc가 현저히 낮아야 정상입니다.")
 
 
+class SceneInferenceDataset(torch.utils.data.Dataset):
+    def __init__(self, pt_dataset, scene_idx):
+        self.pt_dataset = pt_dataset
+        self.scene_idx = scene_idx
+
+    def __len__(self):
+        return 256 # 한 씬당 256개의 Annotation
+
+    def __getitem__(self, anno_idx):
+        # 💡 가장 오래 걸리는 디스크 I/O와 전처리를 여기서 수행합니다.
+        samples, pick_suction_points, pick_normal_points = self.pt_dataset.test_inference(self.scene_idx, anno_idx)
+        # 💡 저장할 때 파일 이름을 위해 anno_idx도 같이 넘겨줍니다.
+        return samples, pick_suction_points, pick_normal_points, anno_idx
+
 
 def inference(scene_idx,valid_data):
+    
+    infer_dataset = SceneInferenceDataset(valid_data, scene_idx)
+    infer_loader = torch.utils.data.DataLoader(
+        infer_dataset,
+        batch_size=1,
+        shuffle=False,
+        num_workers=10, # 💡 CPU 환경에 맞게 8~20 사이로 조절하세요
+        pin_memory=False, 
+        collate_fn=lambda x: x[0] # batch 중첩 방지
+    )
+    
     infer_time_list = []
-    for anno_idx in range(256):
-        samples,pick_suction_points,pick_normal_points = valid_data.test_inference(scene_idx,anno_idx)
-        
-        chunk_size = 4  # or 5
+    # for anno_idx in range(256):
+    #     samples,pick_suction_points,pick_normal_points = valid_data.test_inference(scene_idx,anno_idx)
+    for data in tqdm(infer_loader, desc=f"Inference Scene {scene_idx:03d}", leave=False):
+        samples, pick_suction_points, pick_normal_points, anno_idx = data
+
+        chunk_size = 15  # or 5
         all_scores = []
         all_sigmas = []
         all_collision = []
@@ -240,8 +270,8 @@ def inference(scene_idx,valid_data):
             pick_feature = torch.cat([label['coord'], label['normal']], dim=-1)
             inputs = batch
             with torch.no_grad():
-                pred_score_logit = net(inputs,pick_feature)
-            #all_collision.append(collision_score.detach().cpu())
+                pred_score_logit,collision_score = net(inputs,pick_feature)
+            all_collision.append(collision_score.detach().cpu())
             all_scores.append(pred_score_logit.detach().cpu())
             #all_sigmas.append(pred_sigma_logit.detach().cpu())
 
@@ -249,7 +279,7 @@ def inference(scene_idx,valid_data):
 
 
         pred_score_logit = torch.cat(all_scores, dim=0)   # (B_total, N, 1)
-        #pred_collision_logit = torch.cat(all_collision, dim=0)  
+        pred_collision_logit = torch.cat(all_collision, dim=0)  
         #pred_sigma_logit = torch.cat(all_sigmas, dim=0)
 
         units = pred_score_logit.shape[-1] // 4
@@ -272,10 +302,10 @@ def inference(scene_idx,valid_data):
         evidence_uncertainty = uncertainty.squeeze(-1)
 
         #scores_flat = pred_score_logit.squeeze(-1)
-        scores = pred_score_logit[:, :, 0]
-        #pred_coll = pred_collision_logit.squeeze(-1)
+        scores = pred_score_logit[:, :, 0]/10.0
+        pred_coll = pred_collision_logit.squeeze(-1)
         #scores = np_pred_score.squeeze(-1)c
-        total_score = scores #*(pred_coll > 0.5).float()
+        total_score = scores *(pred_coll <= 0.5).float()
         topk_scores, topk_indices = torch.topk(total_score, k=200, dim=1, largest=True, sorted=True)
         top_suction_indices = topk_indices.detach().cpu().numpy()
 
@@ -298,19 +328,30 @@ def inference(scene_idx,valid_data):
 
         suction_arr = suction_arr.reshape(-1, 7)
 
-        if len(suction_arr)>0:
-            suction_dir = os.path.join(dump_dir, split, 'scene_%04d'%scene_idx, camera, 'suction')
-            os.makedirs(suction_dir, exist_ok=True)
-            print('Saving:', suction_dir+'/%04d.npz'%anno_idx)
-            np.savez(suction_dir+'/%04d.npz'%anno_idx, suction_arr)
-        else:
-            print(f"No suctions generated for scene {scene_idx}, annotation {anno_idx}")
+        # if len(suction_arr)>0:
+        #     suction_dir = os.path.join(dump_dir, split, 'scene_%04d'%scene_idx, camera, 'suction')
+        #     os.makedirs(suction_dir, exist_ok=True)
+        #     print('Saving:', suction_dir+'/%04d.npz'%anno_idx)
+        #     np.savez(suction_dir+'/%04d.npz'%anno_idx, suction_arr)
+        # else:
+        #     print(f"No suctions generated for scene {scene_idx}, annotation {anno_idx}")
 
+        if len(suction_arr) > 0:
+            suction_dir = os.path.join(dump_dir, split, 'scene_%04d' % scene_idx, camera, 'suction')
+            os.makedirs(suction_dir, exist_ok=True)
+            
+            # 🌟 print 대신 tqdm.write 사용
+            # tqdm.write(f"Saving: {suction_dir}/{anno_idx:04d}.npz") 
+            
+            np.savez(os.path.join(suction_dir, '%04d.npz' % anno_idx), suction_arr)
+        else:
+            # 🌟 경고 메시지도 tqdm.write로 출력
+            tqdm.write(f"⚠️ No suctions generated for scene {scene_idx}, annotation {anno_idx}")
 
 
 if __name__ == "__main__":
     scene_list = []
-    valid_data=PT_dataset(dataset_root,split=split,camera='realsense', use_color=False)
+    valid_data=PT_dataset(dataset_root,split=split,camera=camera, use_color=False)
 
     if split == 'test':
         for i in range(100, 190):

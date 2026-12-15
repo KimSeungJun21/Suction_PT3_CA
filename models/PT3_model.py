@@ -1,7 +1,7 @@
 
 import os,sys
 os.environ.pop("BOOST_ROOT", None)
-sys.path.insert(0, "/home/seungjun/seungjun_ws/Pointcept")
+sys.path.insert(0, "/home/seungjun/My_ws/task/PointTransformer/Pointcept")
 
 from functools import partial
 from addict import Dict

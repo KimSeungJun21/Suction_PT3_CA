@@ -124,7 +124,9 @@ def NIG_Reg(y, gamma, v, alpha, beta, omega=0.01, reduction='mean', kl=False):
         reg = error * kl_val
     else:
         # Evidence 기반의 규제항
-        evi = 2 * v + alpha
+        # evi = 2 * v + alpha
+        # reg = error * evi
+        evi = v + 2*alpha
         reg = error * evi
 
     if reduction == 'mean':
@@ -331,9 +333,7 @@ def MT_EvidentialRegressionLoss(y_true, evidential_output, coeff_reg=0.1, coeff_
     loss_mse = modified_mse(gamma, v, alpha, beta, y_true, reduction='none')
     
     # 3. 가중치 마스크 생성 (Data Imbalance 해결)
-#    weight_mask = torch.ones_like(y_true)
-    weight_mask = torch.ones_like(y_true) * 0.1
-
+    weight_mask = torch.ones_like(y_true)
     if pos_weight != 1.0:
         active_mask = y_true > 1e-4
         weight_mask[active_mask] = 1.0 + (pos_weight - 1.0) * y_true[active_mask]
@@ -434,6 +434,27 @@ def weighted_mse_loss(pred, target, weight_val=2.0):
     weights = torch.where(target > 0.001, weight_val, 1.0)
     return (raw_loss * weights).mean()
 
+class AutomaticWeightedLoss(nn.Module):
+    def __init__(self, num_tasks=2):
+        super(AutomaticWeightedLoss, self).__init__()
+        # 학습 가능한 파라미터 s (초기값은 0으로 설정)
+        # s = log(sigma^2) 입니다.
+        self.log_vars = nn.Parameter(torch.zeros(num_tasks))
+
+    def forward(self, loss_edl, loss_coll):
+        # 1. Grasp Score (Regression 성격)
+        s1 = self.log_vars[0]
+        # 논문 수식: 0.5 * exp(-s1) * L1 + 0.5 * s1
+        loss1 = 0.5 * torch.exp(-s1) * loss_edl + 0.5 * s1
+        
+        # 2. Collision (Classification 성격)
+        s2 = self.log_vars[1]
+        # 논문 수식: exp(-s2) * L2 + 0.5 * s2
+        loss2 = torch.exp(-s2) * loss_coll + 0.5 * s2
+        
+        return loss1 + loss2
+
+
 class FocalLoss(nn.Module):
     def __init__(self, alpha=0.25, gamma=2.0, logits=True, reduce=True):
         super(FocalLoss, self).__init__()
@@ -482,3 +503,103 @@ class AleatoricLoss(nn.Module):
         loss2 = sigma
         loss = (0.5 * (loss1 + loss2)).mean()
         return loss
+
+
+# class DWAMultiTaskLoss(nn.Module):
+#     def __init__(self, num_tasks=2, temperature=2.0):
+#         super(DWAMultiTaskLoss, self).__init__()
+#         self.num_tasks = num_tasks
+#         self.temperature = temperature # 논문에서 권장하는 T=2.0
+#         self.current_weights = 0
+#         # 이전 2개 에포크의 평균 Loss를 저장할 버퍼 (초기값 1.0)
+#         self.register_buffer('loss_t1', torch.ones(num_tasks)) # 바로 직전 에포크
+#         self.register_buffer('loss_t2', torch.ones(num_tasks)) # 2단계 전 에포크
+        
+#     def forward(self, loss_edl, loss_coll, epoch):
+#         # 현재 배치의 Loss들
+#         losses = torch.stack([loss_edl, loss_coll])
+        
+#         # 에포크 0, 1일 때는 비교할 과거 데이터가 없으므로 가중치를 동등하게 1.0 부여
+#         if epoch < 2:
+#             weights = torch.ones(self.num_tasks, device=losses.device)
+#         else:
+#             # 1. Loss 감소율(Descending rate) 계산: w = L(t-1) / L(t-2)
+#             # ERN Loss가 음수일 수 있으므로 크기(비율)만 보기 위해 절댓값(abs) 취함
+#             rate = torch.abs(self.loss_t1) / (torch.abs(self.loss_t2) + 1e-8)
+            
+#             # 2. 논문의 DWA Softmax 수식 적용: M * exp(r / T) / sum(exp(r / T))
+#             exp_rate = torch.exp(rate / self.temperature)
+#             weights = self.num_tasks * exp_rate / torch.sum(exp_rate)
+            
+#         # 🔥 핵심: 가중치(weights)를 통한 역전파 차단! (가중치는 상수로만 취급)
+#         weights = weights.detach() 
+#         self.current_weights = weights
+
+#         # 3. 최종 Loss 결합
+#         total_loss = weights[0] * loss_edl + weights[1] * loss_coll
+        
+#         return total_loss
+
+#     # 💡 학습 루프(Training Loop)에서 매 에포크가 끝날 때마다 호출해줘야 함!
+#     def update_epoch_losses(self, current_epoch_avg_losses):
+#         """
+#         current_epoch_avg_losses: [해당 에포크의 평균 loss_edl, 평균 loss_coll] 리스트
+#         """
+#         self.loss_t2.copy_(self.loss_t1)
+#         self.loss_t1.copy_(torch.tensor(current_epoch_avg_losses, dtype=torch.float32))
+
+
+class DWAMultiTaskLoss(nn.Module):
+    def __init__(self, num_tasks=2, temperature=2.0):
+        super(DWAMultiTaskLoss, self).__init__()
+        self.num_tasks = num_tasks
+        self.temperature = temperature # 논문에서 권장하는 T=2.0
+        self.edl_shift = 3.0     # 🔥 EDL Loss 음수 방지를 위한 Shift 값 (+3.0)
+        self.current_weights = 0
+        
+        # 이전 2개 에포크의 평균 Loss를 저장할 버퍼 (초기값 1.0)
+        self.register_buffer('loss_t1', torch.ones(num_tasks)) # 바로 직전 에포크
+        self.register_buffer('loss_t2', torch.ones(num_tasks)) # 2단계 전 에포크
+        
+    def forward(self, loss_edl, loss_coll, epoch):
+        # 현재 배치의 Loss들
+        losses = torch.stack([loss_edl, loss_coll])
+        
+        # 에포크 0, 1일 때는 비교할 과거 데이터가 없으므로 가중치를 동등하게 1.0 부여
+        if epoch < 2:
+            weights = torch.ones(self.num_tasks, device=losses.device)
+        else:
+            # 1. Loss 감소율(Descending rate) 계산: w = L(t-1) / L(t-2)
+            # 🔥 수정됨: update_epoch_losses에서 이미 양수로 만들었으므로 abs() 제거!
+            # 부호 꼬임 없이 순수하게 Loss가 줄어든 '비율'만 정확히 계산합니다.
+            rate = self.loss_t1 / (self.loss_t2 + 1e-8)
+            
+            # 2. 논문의 DWA Softmax 수식 적용: M * exp(r / T) / sum(exp(r / T))
+            exp_rate = torch.exp(rate / self.temperature)
+            weights = self.num_tasks * exp_rate / torch.sum(exp_rate)
+            
+        # 🔥 핵심: 가중치(weights)를 통한 역전파 차단! (가중치는 상수로만 취급)
+        weights = weights.detach() 
+        self.current_weights = weights
+
+        # 3. 최종 Loss 결합
+        # 주의: 역전파되는 실제 Loss에는 Shift를 적용하지 않아야 원본 Gradient가 100% 유지됩니다.
+        total_loss = weights[0] * loss_edl + weights[1] * loss_coll
+        
+        return total_loss
+
+    # 💡 학습 루프(Training Loop)에서 매 에포크가 끝날 때마다 호출해줘야 함!
+    def update_epoch_losses(self, current_epoch_avg_losses):
+        """
+        current_epoch_avg_losses: [해당 에포크의 평균 loss_edl, 평균 loss_coll] 리스트
+        """
+        # 🔥 수정됨: EDL Loss(인덱스 0)에만 Shift 값을 더해 양수로 안전하게 띄워줍니다.
+        safe_edl_loss = current_epoch_avg_losses[0] + self.edl_shift
+        safe_coll_loss = current_epoch_avg_losses[1]
+        
+        safe_losses = [safe_edl_loss, safe_coll_loss]
+        
+        self.loss_t2.copy_(self.loss_t1)
+        
+        # device 일치를 위해 버퍼의 device 속성을 명시해주는 것이 안전합니다.
+        self.loss_t1.copy_(torch.tensor(safe_losses, dtype=torch.float32, device=self.loss_t1.device))

@@ -3,6 +3,9 @@ import os
 import numpy as np
 import argparse
 import random
+import warnings
+warnings.filterwarnings("ignore", category=RuntimeWarning)
+
 
 def setup_seed(seed):
     np.random.seed(seed)
@@ -42,8 +45,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--split', default='test_novel', help='dataset split [default: test_seen]')
     parser.add_argument('--camera', default='realsense', help='camera to use [default: realsense]')
-    parser.add_argument('--dump_dir', default='mpt_evidence', help='where to save')
-    parser.add_argument('--dataset_root', default='/home/kimseungjun/datasets/graspnet_data/suctionnet', help='where dataset is')
+    parser.add_argument('--dump_dir', default='mpt_evidence_correct_10', help='where to save')
+    parser.add_argument('--dataset_root', default='/home/seungjun/My_ws/graspnet_data/suctionnet', help='where dataset is')
     parser.add_argument('--num_workers', type=int, default=10, help='Number of workers used in evaluation [default: 10]')
     cfgs = parser.parse_args()
 

@@ -173,13 +173,19 @@ def data_analyze(scene_idx, valid_data):
             gt_score_raw = (seal * wrench)
             
             with torch.no_grad():
-                pred_logit = net(batch, pick_feature)
+                pred_logit,pred_collision_logit = net(batch, pick_feature)
 
             units = pred_logit.shape[-1] // 4
             gamma, v, alpha, beta = torch.split(pred_logit, units, dim=-1)
             eps = 1e-6
-            
-            gamma_raw = gamma.squeeze(-1)
+
+            hard_threshold = 0.5
+            combined_gamma = torch.where(pred_collision_logit > hard_threshold, 
+                                        torch.tensor(-1e9, device=gamma.device), 
+                                        gamma)
+
+
+            gamma_raw = combined_gamma.squeeze(-1)/10.0
             ale_raw = beta / (alpha - 1 + eps)
             epi_raw = beta / (v * (alpha - 1 + eps) + eps)
             

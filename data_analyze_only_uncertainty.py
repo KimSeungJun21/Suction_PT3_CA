@@ -13,6 +13,7 @@ current_file_path = Path(__file__).resolve()
 path = Path(current_file_path)
 work_path = str(path.parent.parent)
 sys.path.insert(0, work_path)
+import gc  # 메모리 관리를 위해 추가
 
 # Add paths for MPT model
 os.environ.pop("BOOST_ROOT", None)
@@ -251,11 +252,12 @@ def data_analyze(scene_idx,valid_data):
             collision_label = label.get('collision', torch.zeros_like(seal_label_score)).float().to(device)  # (B, N)
 
             with torch.no_grad():
-#                pred_score_logit,collision_score = net(inputs,pick_feature)
-                pred_score_logit = net(inputs,pick_feature)
-
+                pred_score_logit,collision_score = net(inputs,pick_feature)
+                #pred_score_logit = net(inputs,pick_feature)
+                torch.cuda.empty_cache()
+            
             all_pred_scores.append(pred_score_logit.detach().cpu())
-#            all_pred_collision.append(collision_score.detach().cpu())
+            all_pred_collision.append(collision_score.detach().cpu())
             gt_score_batch = (seal_label_score * wrench_label_score).detach().cpu()
             all_GT_scores.append(gt_score_batch)
             all_GT_collision.append(collision_label.detach().cpu())
@@ -298,154 +300,247 @@ def data_analyze(scene_idx,valid_data):
             torch.cuda.empty_cache()  # optional but helpful
 
         pred_score_logit = torch.cat(all_pred_scores, dim=0)   # (B_total, N, 1)
-        #pred_collision_logit = torch.cat(all_pred_collision, dim=0)
+        pred_collision_logit = torch.cat(all_pred_collision, dim=0)
         GT_score_logit = torch.cat(all_GT_scores, dim=0)   # (B_total, N, 1)
         GT_collision_logit = torch.cat(all_GT_collision, dim=0)  
 
+        num_samples = pred_score_logit.shape[0] # B_total (해당 뷰에 있는 개별 샘플/물체 개수)
+
+        # 🚨 여기서부터 물체(샘플) 개별로 루프를 돌면서 따로 그립니다!
+        for obj_idx in range(num_samples):
+            if obj_idx >= 5:  # 한 뷰당 5개의 물체(샘플)만 그리고 다음으로 넘어감
+                break
+
+            single_pred_logit = pred_score_logit[obj_idx]
+            single_gt_score = GT_score_logit[obj_idx].view(-1, 1).cpu().numpy()
+            single_gt_coll = GT_collision_logit[obj_idx].view(-1, 1).cpu().numpy()
+
+            units = single_pred_logit.shape[-1] // 4
+            gamma, v, alpha, beta = torch.split(single_pred_logit, units, dim=-1)
+
+            eps = 1e-6
+            # 1. Raw Uncertainty 계산
+            aleatoric_raw = (beta / (alpha - 1 + eps)).view(-1).cpu().numpy()
+            epistemic_raw = (beta / (v * (alpha - 1 + eps) + eps)).view(-1).cpu().numpy()
+            total_unc_raw = aleatoric_raw + epistemic_raw
+            
+            # 2. Min-Max Scaled Uncertainty 계산 (0 ~ 1 범위로 정규화)
+            def min_max_scale(arr):
+                min_val, max_val = np.min(arr), np.max(arr)
+                if max_val - min_val < eps: return np.zeros_like(arr)
+                return (arr - min_val) / (max_val - min_val)
+
+            aleatoric_scaled = min_max_scale(aleatoric_raw)
+            epistemic_scaled = min_max_scale(epistemic_raw)
+            total_unc_scaled = min_max_scale(total_unc_raw)
+            
+            # 예측값 및 GT 추출 (gamma를 10으로 나누는 로직 유지)
+            gamma_np = (single_pred_logit[:, 0] / 10.0).cpu().numpy()
+            gamma_flat = gamma_np.flatten()
+            gt_score_flat = single_gt_score.flatten()
+
+            # 3. X축 데이터: Absolute Error
+            abs_error = np.abs(gt_score_flat - gamma_flat)
+
+            # 마스크 및 클래스 정의
+            gt_classes = [
+                (gt_score_flat == 0, 'GT = 0', 'gray'),
+                ((gt_score_flat > 0.0) & (gt_score_flat <= 0.2), '0 < GT <= 0.2', 'purple'),
+                ((gt_score_flat > 0.2) & (gt_score_flat <= 0.4), '0.2 < GT <= 0.4', 'blue'),
+                ((gt_score_flat > 0.4) & (gt_score_flat <= 0.6), '0.4 < GT <= 0.6', 'cyan'),
+                ((gt_score_flat > 0.6) & (gt_score_flat <= 0.8), '0.6 < GT <= 0.8', 'orange'),
+                ((gt_score_flat > 0.8) & (gt_score_flat <= 1.0), '0.8 < GT <= 1.0', 'red')
+            ]
+            
+            gt_coll_flat = single_gt_coll.flatten()
+            success_mask = (gt_coll_flat == 0)   
+            collision_mask = (gt_coll_flat == 1) 
+
+            # 3x3 서브플롯 생성 (세로 길이 18로 더 길게)
+            fig, axes = plt.subplots(3, 3, figsize=(20, 18))
+            
+            # Y축 최대값 (아웃라이어 방지용)
+            max_ale = np.percentile(aleatoric_raw, 99) if len(aleatoric_raw) > 0 else 1.0
+            max_epi = np.percentile(epistemic_raw, 99) if len(epistemic_raw) > 0 else 1.0
+            
+            # zip으로 묶어서 열(Column) 단위로 순회
+            uncertainties = [
+                (aleatoric_raw, aleatoric_scaled, 'Aleatoric', max_ale),
+                (epistemic_raw, epistemic_scaled, 'Epistemic', max_epi),
+                (total_unc_raw, total_unc_scaled, 'Total Unc', max_ale + max_epi)
+            ]
+
+            for i, (unc_raw, unc_scaled, title, y_max) in enumerate(uncertainties):
+                # -----------------------------------------------------
+                # [1행] 충돌/비충돌 색상 + Raw Uncertainty
+                # -----------------------------------------------------
+                ax_top = axes[0, i]
+                ax_top.scatter(abs_error[success_mask], unc_raw[success_mask], 
+                               alpha=0.3, s=5, color='blue', label='Success')
+                ax_top.scatter(abs_error[collision_mask], unc_raw[collision_mask], 
+                               alpha=0.3, s=5, color='red', label='Collision')
+                
+                ax_top.set_xlabel('Absolute Error')
+                ax_top.set_ylabel('Raw Uncertainty')
+                ax_top.set_title(f'[Row 1: Coll/Succ] {title}')
+                ax_top.set_ylim(-0.05 * y_max, y_max * 1.1) 
+                ax_top.grid(True, alpha=0.3)
+                ax_top.legend(markerscale=4, loc='upper right')
+
+                # -----------------------------------------------------
+                # [2행] GT 클래스 색상 + Raw Uncertainty
+                # -----------------------------------------------------
+                ax_mid = axes[1, i]
+                for mask, label_name, color in gt_classes:
+                    if np.any(mask):
+                        ax_mid.scatter(abs_error[mask], unc_raw[mask], 
+                                       alpha=0.4, s=5, color=color, label=label_name)
+                
+                ax_mid.set_xlabel('Absolute Error')
+                ax_mid.set_ylabel('Raw Uncertainty')
+                ax_mid.set_title(f'[Row 2: GT Class] {title}')
+                ax_mid.set_ylim(-0.05 * y_max, y_max * 1.1) 
+                ax_mid.grid(True, alpha=0.3)
+                ax_mid.legend(markerscale=4, loc='upper right')
+
+                # -----------------------------------------------------
+                # [3행] GT 클래스 색상 + Min-Max Scaled Uncertainty
+                # -----------------------------------------------------
+                ax_bot = axes[2, i]
+                for mask, label_name, color in gt_classes:
+                    if np.any(mask):
+                        ax_bot.scatter(abs_error[mask], unc_scaled[mask], 
+                                       alpha=0.4, s=5, color=color, label=label_name)
+                
+                ax_bot.set_xlabel('Absolute Error')
+                ax_bot.set_ylabel('Min-Max Scaled Uncertainty')
+                ax_bot.set_title(f'[Row 3: Min-Max] {title}')
+                ax_bot.set_ylim(-0.05, 1.05) # 정규화 되었으므로 0~1 고정
+                ax_bot.grid(True, alpha=0.3)
+                ax_bot.legend(markerscale=4, loc='upper right')
+
+            plt.suptitle(f'Scene: {scene_idx}, Anno: {anno_idx}, Object: {obj_idx} | Uncertainty Analysis', fontsize=20)
+            plt.tight_layout(rect=[0, 0, 1, 0.96]) 
+
+            # 저장 및 메모리 해제
+            scene_dir = os.path.join(score_uncertainty_path, f'scene_{scene_idx:03d}')
+            os.makedirs(scene_dir, exist_ok=True)
+            file_name_unc = f'unc_analysis_scene{scene_idx:03d}_anno{anno_idx:03d}_obj{obj_idx:03d}.png'
+            
+            plt.savefig(os.path.join(scene_dir, file_name_unc), dpi=150)
+            
+            # [중요] 메모리 누수 완벽 차단
+            fig.clf()
+            plt.close(fig)
+            plt.close('all')
+
+        # 🚨 [추가] 하나의 Anno(카메라 뷰) 전체 종합 시각화 🚨
+        # 배치 차원(B_total)과 포인트 차원(N)을 모두 한 번에 계산
         units = pred_score_logit.shape[-1] // 4
-        gamma, v, alpha, beta = torch.split(pred_score_logit, units, dim=-1)
+        gamma_all, v_all, alpha_all, beta_all = torch.split(pred_score_logit, units, dim=-1)
 
-        total_evidence = 2*v+alpha
-        ######################################3
-        """
-        점수를 얼마나 정교하게 예측했는지가 evidence와 관련이 있는가?(not collision)
-        """
-        gamma_np = gamma.view(-1, 1).cpu().numpy()
-        evidence_np = total_evidence.view(-1, 1).cpu().numpy()
-
-        gt_score_np = GT_score_logit.view(-1, 1).cpu().numpy()
-        GT_collision_np = GT_collision_logit.view(-1, 1).cpu().numpy()
-
-        # 2. Min-Max 스케일러 생성 및 적용
-        scaler = MinMaxScaler()
-
-        # 점수 정규화 (보통 이미 0~1 사이라면 생략 가능)
-        gamma_norm = scaler.fit_transform(gamma_np)
-
-        ################################################################
         eps = 1e-6
-        # 1. 원본 Uncertainty 계산 (스케일링 절대 금지!)
-        aleatoric_np = (beta / (alpha - 1 + eps)).view(-1).cpu().numpy()
-        epistemic_np = (beta / (v * (alpha - 1 + eps) + eps)).view(-1).cpu().numpy()
-        total_unc_np = aleatoric_np + epistemic_np
+        # 전체 데이터 Raw Uncertainty 계산
+        aleatoric_raw_all = (beta_all / (alpha_all - 1 + eps)).view(-1).cpu().numpy()
+        epistemic_raw_all = (beta_all / (v_all * (alpha_all - 1 + eps) + eps)).view(-1).cpu().numpy()
+        total_unc_raw_all = aleatoric_raw_all + epistemic_raw_all
         
-        gamma_flat = gamma_np.flatten()
-        
-        # 2. GT 기준으로 마스크(Mask) 생성: 충돌(Collision) vs 성공(Success)
-        # collision_label이 1이면 충돌, 0이면 성공이라고 가정
-        collision_mask = GT_collision_logit.view(-1).cpu().numpy() == 1.0
-        success_mask = ~collision_mask
+        # 전체 데이터 Min-Max 스케일링
+        def min_max_scale(arr):
+            min_val, max_val = np.min(arr), np.max(arr)
+            if max_val - min_val < eps: return np.zeros_like(arr)
+            return (arr - min_val) / (max_val - min_val)
 
-        fig, axes = plt.subplots(1, 3, figsize=(20, 6))
+        aleatoric_scaled_all = min_max_scale(aleatoric_raw_all)
+        epistemic_scaled_all = min_max_scale(epistemic_raw_all)
+        total_unc_scaled_all = min_max_scale(total_unc_raw_all)
+
+        # 전체 예측값 및 GT 추출 (모두 1차원 flatten)
+        gamma_np_all = (gamma_all[:, :, 0] / 10.0).cpu().numpy().flatten()
+        gt_score_flat_all = GT_score_logit.view(-1).cpu().numpy()
+        gt_coll_flat_all = GT_collision_logit.view(-1).cpu().numpy()
+
+        abs_error_all = np.abs(gt_score_flat_all - gamma_np_all)
+
+        gt_classes_all = [
+            (gt_score_flat_all == 0, 'GT = 0', 'gray'),
+            ((gt_score_flat_all > 0.0) & (gt_score_flat_all <= 0.2), '0 < GT <= 0.2', 'purple'),
+            ((gt_score_flat_all > 0.2) & (gt_score_flat_all <= 0.4), '0.2 < GT <= 0.4', 'blue'),
+            ((gt_score_flat_all > 0.4) & (gt_score_flat_all <= 0.6), '0.4 < GT <= 0.6', 'cyan'),
+            ((gt_score_flat_all > 0.6) & (gt_score_flat_all <= 0.8), '0.6 < GT <= 0.8', 'orange'),
+            ((gt_score_flat_all > 0.8) & (gt_score_flat_all <= 1.0), '0.8 < GT <= 1.0', 'red')
+        ]
         
-        # 3. Y축을 보기 좋게 제한 (극단적인 아웃라이어가 그래프를 망치는 것 방지)
-        # 상위 1% 정도의 극단값은 잘라내고 보여주는 것이 패턴 분석에 좋습니다.
-        max_ale = np.percentile(aleatoric_np, 99)
-        max_epi = np.percentile(epistemic_np, 99)
+        success_mask_all = (gt_coll_flat_all == 0)   
+        collision_mask_all = (gt_coll_flat_all == 1) 
+
+        # 전체 데이터를 위한 3x3 도화지 생성
+        fig, axes = plt.subplots(3, 3, figsize=(20, 18))
         
-        uncertainties = [
-            (aleatoric_np, 'Aleatoric (Data Noise)', max_ale),
-            (epistemic_np, 'Epistemic (Model Knowledge)', max_epi),
-            (total_unc_np, 'Total Uncertainty', max_ale + max_epi)
+        max_ale_all = np.percentile(aleatoric_raw_all, 99) if len(aleatoric_raw_all) > 0 else 1.0
+        max_epi_all = np.percentile(epistemic_raw_all, 99) if len(epistemic_raw_all) > 0 else 1.0
+        
+        uncertainties_all = [
+            (aleatoric_raw_all, aleatoric_scaled_all, 'Aleatoric', max_ale_all),
+            (epistemic_raw_all, epistemic_scaled_all, 'Epistemic', max_epi_all),
+            (total_unc_raw_all, total_unc_scaled_all, 'Total Unc', max_ale_all + max_epi_all)
         ]
 
-        for i, (unc_data, title, y_max) in enumerate(uncertainties):
-            ax = axes[i]
-            
-            # 성공 데이터는 파란색 (파지 성공)
-            ax.scatter(gamma_flat[success_mask], unc_data[success_mask], 
-                       alpha=0.3, s=5, color='blue', label='Success (GT)')
-            
-            # 충돌 데이터는 빨간색 (파지 실패/충돌)
-            ax.scatter(gamma_flat[collision_mask], unc_data[collision_mask], 
-                       alpha=0.3, s=5, color='red', label='Collision (GT)')
-            
-            ax.set_xlabel('Predicted Score (Gamma)')
-            ax.set_ylabel('Raw Uncertainty Value')
-            ax.set_title(title)
-            
-            # Y축 한계치 설정 (극단값 제외하고 패턴 보기)
-            ax.set_ylim(-0.05 * y_max, y_max * 1.1) 
-            ax.grid(True, alpha=0.3)
-            ax.legend() # 범례 추가
+        for i, (unc_raw, unc_scaled, title, y_max) in enumerate(uncertainties_all):
+            # [1행] 충돌/비충돌 
+            ax_top = axes[0, i]
+            ax_top.scatter(abs_error_all[success_mask_all], unc_raw[success_mask_all], 
+                           alpha=0.2, s=3, color='blue', label='Success') # 포인트 많으므로 점 크기(s)와 투명도(alpha) 줄임
+            ax_top.scatter(abs_error_all[collision_mask_all], unc_raw[collision_mask_all], 
+                           alpha=0.2, s=3, color='red', label='Collision')
+            ax_top.set_xlabel('Absolute Error'); ax_top.set_ylabel('Raw Uncertainty')
+            ax_top.set_title(f'[Row 1: Coll/Succ] {title}')
+            ax_top.set_ylim(-0.05 * y_max, y_max * 1.1); ax_top.grid(True, alpha=0.3)
+            ax_top.legend(markerscale=5, loc='upper right')
 
-        plt.suptitle(f'Scene: {scene_idx}, Anno: {anno_idx} | Raw Uncertainty Analysis', fontsize=16)
-        plt.tight_layout()
+            # [2행] GT 클래스 + Raw
+            ax_mid = axes[1, i]
+            for mask, label_name, color in gt_classes_all:
+                if np.any(mask):
+                    ax_mid.scatter(abs_error_all[mask], unc_raw[mask], 
+                                   alpha=0.2, s=3, color=color, label=label_name)
+            ax_mid.set_xlabel('Absolute Error'); ax_mid.set_ylabel('Raw Uncertainty')
+            ax_mid.set_title(f'[Row 2: GT Class] {title}')
+            ax_mid.set_ylim(-0.05 * y_max, y_max * 1.1); ax_mid.grid(True, alpha=0.3)
+            ax_mid.legend(markerscale=5, loc='upper right')
 
-        # 저장
-        file_name_unc = f'uncertainty_analysis_scene{scene_idx:03d}_anno{anno_idx:03d}.png'
-        plt.savefig(os.path.join(score_uncertainty_path, file_name_unc), dpi=150)
-        plt.close()
+            # [3행] GT 클래스 + Min-Max
+            ax_bot = axes[2, i]
+            for mask, label_name, color in gt_classes_all:
+                if np.any(mask):
+                    ax_bot.scatter(abs_error_all[mask], unc_scaled[mask], 
+                                   alpha=0.2, s=3, color=color, label=label_name)
+            ax_bot.set_xlabel('Absolute Error'); ax_bot.set_ylabel('Min-Max Scaled Unc')
+            ax_bot.set_title(f'[Row 3: Min-Max] {title}')
+            ax_bot.set_ylim(-0.05, 1.05); ax_bot.grid(True, alpha=0.3)
+            ax_bot.legend(markerscale=5, loc='upper right')
 
-        ################################################################
-        eps = 1e-6
-        # 1. 원본 Uncertainty 계산 (스케일링 절대 금지!)
-        aleatoric_np = (beta / (alpha - 1 + eps)).view(-1).cpu().numpy()
-        epistemic_np = (beta / (v * (alpha - 1 + eps) + eps)).view(-1).cpu().numpy()
-        total_unc_np = aleatoric_np + epistemic_np
+        plt.suptitle(f'Scene: {scene_idx}, Anno: {anno_idx} | AGGREGATED Uncertainty (All Objects)', fontsize=22, fontweight='bold')
+        plt.tight_layout(rect=[0, 0, 1, 0.96]) 
+
+        # ALL_OBJS라는 이름으로 저장
+        scene_dir = os.path.join(score_uncertainty_path, f'scene_{scene_idx:03d}')
+        os.makedirs(scene_dir, exist_ok=True)
+        file_name_unc_all = f'unc_analysis_scene{scene_idx:03d}_anno{anno_idx:03d}_ALL_OBJS.png'
+        plt.savefig(os.path.join(scene_dir, file_name_unc_all), dpi=150)
         
-        gamma_flat = gamma_np.flatten()
-        
-        # 2. GT 기준으로 기본 마스크 생성
-        collision_mask = GT_collision_logit.view(-1).cpu().numpy() == 1.0
-        success_mask = ~collision_mask
+        fig.clf()
+        plt.close(fig)
+        plt.close('all')
 
-        # 🚀 3. [추가] 예측값(Gamma)이 0 근처인 데이터 제외 마스크 생성
-        # 딥러닝 특성상 정확히 0.0이 아닐 수 있으므로 작은 임계값 사용 (필요시 조정)
-        pred_threshold = 0.2
-        valid_pred_mask = gamma_flat > pred_threshold
+        # =================================================================
+        # [기존 코드] 이 아래부터 메모리 해제 유지!
+        # =================================================================
+        del pred_score_logit, pred_collision_logit, GT_score_logit, GT_collision_logit
+        del gamma_all, v_all, alpha_all, beta_all  # 방금 쓴 것도 날려줍니다
+        import gc
+        gc.collect()
 
-        # 최종 플롯용 마스크 (GT 조건 AND 예측값 조건)
-        plot_success_mask = success_mask & valid_pred_mask
-        plot_collision_mask = collision_mask & valid_pred_mask
-
-        fig, axes = plt.subplots(1, 3, figsize=(20, 6))
-        
-        # 🚀 4. [수정] 0으로 예측된 것을 제외한 '남은 데이터' 기준으로 Y축 재설정
-        # 이렇게 해야 Y축이 바닥에 붙어있던 나머지 점들에 맞춰 예쁘게 확대(Zoom-in)됩니다.
-        valid_ale = aleatoric_np[valid_pred_mask]
-        valid_epi = epistemic_np[valid_pred_mask]
-        
-        # 만약 valid 데이터가 아예 없을 경우를 대비한 안전장치
-        if len(valid_ale) > 0:
-            max_ale = np.percentile(valid_ale, 99)
-            max_epi = np.percentile(valid_epi, 99)
-        else:
-            max_ale, max_epi = 1.0, 1.0
-        
-        uncertainties = [
-            (aleatoric_np, 'Aleatoric (Data Noise)', max_ale),
-            (epistemic_np, 'Epistemic (Model Knowledge)', max_epi),
-            (total_unc_np, 'Total Uncertainty', max_ale + max_epi)
-        ]
-
-        for i, (unc_data, title, y_max) in enumerate(uncertainties):
-            ax = axes[i]
-            
-            # 성공 데이터 (파란색)
-            ax.scatter(gamma_flat[plot_success_mask], unc_data[plot_success_mask], 
-                       alpha=0.4, s=5, color='blue', label='Success (GT)')
-            
-            # 충돌 데이터 (빨간색)
-            ax.scatter(gamma_flat[plot_collision_mask], unc_data[plot_collision_mask], 
-                       alpha=0.4, s=5, color='red', label='Collision (GT)')
-            
-            ax.set_xlabel('Predicted Score (Gamma)')
-            ax.set_ylabel('Raw Uncertainty Value')
-            ax.set_title(title)
-            
-            # Y축 한계치 설정 (0 예측 데이터가 빠진 상태의 최대치 적용)
-            ax.set_ylim(-0.05 * y_max, y_max * 1.1) 
-            ax.grid(True, alpha=0.3)
-            ax.legend()
-
-        plt.suptitle(f'Scene: {scene_idx}, Anno: {anno_idx} | Uncertainty (Excluding Pred~0)', fontsize=16)
-        plt.tight_layout()
-
-        # 저장 (이름을 조금 바꿔서 원본과 비교하기 쉽게 만듦)
-        file_name_unc = f'uncertainty_analysis_scene{scene_idx:03d}_anno{anno_idx:03d}_no_zeros.png'
-        plt.savefig(os.path.join(score_uncertainty_path, file_name_unc), dpi=150)
-        plt.close()
 
 if __name__ == "__main__":
     scene_list = []

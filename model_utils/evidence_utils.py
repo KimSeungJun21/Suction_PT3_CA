@@ -28,7 +28,7 @@ class DenseNormalGamma(nn.Module):
     def forward(self, x):
         output = self.linear(x)
         mu, logv, logalpha, logbeta = torch.split(output, self.units, dim=-1)
-        mu = torch.sigmoid(mu)
+        #mu = torch.sigmoid(mu)
         v = self.evidence(logv) + 1e-6
         alpha = self.evidence(logalpha) + 1 + 1e-6
         beta = self.evidence(logbeta) + 1e-6
