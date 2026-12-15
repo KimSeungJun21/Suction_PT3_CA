@@ -9,6 +9,7 @@ import scipy.io as scio
 import time
 import pickle
 from pathlib import Path
+
 current_file_path = Path(__file__).resolve()
 path = Path(current_file_path)
 work_path = str(path.parent.parent)
@@ -17,15 +18,10 @@ sys.path.insert(0, work_path)
 # Add paths for MPT model
 os.environ.pop("BOOST_ROOT", None)
 from sklearn.preprocessing import MinMaxScaler
+
 # Pointcept 라이브러리 경로 설정
 pointcept_path = os.environ.get('POINTCEPT_PATH', None)
 if pointcept_path is None:
-    # 프로젝트 내 Pointcept-main 디렉토리 찾기
-    #base_dir = os.path.dirname(os.path.abspath(__file__))
-    #pointcept_path = os.path.join(base_dir, 'MPT_cross_attention_0119', 'Pointcept-main')
-    
-    # Pointcept-main이 없으면 기본 경로 시도
-    #if not os.path.exists(pointcept_path):
     pointcept_path = "/home/kimseungjun/task/PointTransformer/Pointcept"
 
 if os.path.exists(pointcept_path):
@@ -34,7 +30,7 @@ if os.path.exists(pointcept_path):
 else:
     print(f"Warning: Pointcept path not found: {pointcept_path}")
     print("Please set POINTCEPT_PATH environment variable or ensure Pointcept-main is in MPT_cross_attention/")
-#from utils.data_utils import CameraInfo, create_point_cloud_from_depth_image, get_workspace_mask
+
 from models.My_model import PTCrossATT
 from model_utils.data_loader_suctionnet import (
     CenterShift, NormalizeColor, ToTensor, Collect, GridSample, SphereCrop
@@ -45,6 +41,7 @@ from model_utils.loader_utils import (CenterShift,NormalizeColor,ToTensor,Collec
 from model_utils.data_loader_suctionnet import PT_dataset, unified_collate_fn
 import matplotlib.pyplot as plt
 import random
+
 def setup_seed(seed):
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
@@ -89,7 +86,6 @@ if seg_model not in ['uoais', 'uois']:
 
 dump_dir = os.path.join('experiment', cfgs.dump_dir)
 torch.cuda.set_device(device)
-#suction_dir = os.path.join(dump_dir, split, 'scene_%04d'%scene_idx, camera, 'suction')
 os.makedirs(dump_dir, exist_ok=True)
 
 # Load MPT model
@@ -116,35 +112,20 @@ def chunk_list(lst, chunk_size):
 
 from collections.abc import Mapping, Sequence
 def to_device(data, device):
-    """
-    딕셔너리나 리스트가 중첩되어 있어도 끝까지 파고들어서 
-    모든 Tensor를 device로 옮겨주는 함수
-    """
     if isinstance(data, torch.Tensor):
         return data.to(device, non_blocking=True)
-    elif isinstance(data, Mapping):  # 딕셔너리인 경우 (scene, target, label 등)
+    elif isinstance(data, Mapping): 
         return {k: to_device(v, device) for k, v in data.items()}
-    elif isinstance(data, Sequence) and not isinstance(data, (str, bytes)): # 리스트인 경우
+    elif isinstance(data, Sequence) and not isinstance(data, (str, bytes)): 
         return [to_device(d, device) for d in data]
     else:
         return data
-def get_top_k_precision(df, score_col, gt_col, k=50):
-    """일반적인 Top-K Precision 계산"""
-    if len(df) < k: return 0.0
-    top_k_pred = set(df.nlargest(k, score_col).index)
-    top_k_gt = set(df.nlargest(k, gt_col).index)
-    return len(top_k_pred.intersection(top_k_gt)) / k
 
-def get_tiered_top_k_precision(df, raw_col, calib_col, gt_col, k_initial=200, k_final=50):
-    """200개 선별 후 50개 보정 선정 (Tiered Filtering)"""
-    if len(df) < k_initial:
-        return get_top_k_precision(df, calib_col, gt_col, k=k_final)
-    # 1. 원본 점수로 200개 선점
-    top_200_df = df.nlargest(k_initial, raw_col)
-    # 2. 그 안에서 보정 점수로 50개 최종 선정
-    top_50_pred = set(top_200_df.nlargest(k_final, calib_col).index)
-    top_50_gt = set(df.nlargest(k_final, gt_col).index)
-    return len(top_50_pred.intersection(top_50_gt)) / k_final
+def get_top_k_precision_fixed(df_pred, score_col, global_gt_set, k=50):
+    if len(df_pred) < k: return 0.0
+    top_k_pred = set(df_pred.nlargest(k, score_col).index)
+    return len(top_k_pred.intersection(global_gt_set)) / k
+
 
 ##########
 TOTAL_SCENE_NUM = 190
@@ -153,164 +134,239 @@ import open3d as o3d
 import seaborn as sns
 import pandas as pd
 
+def get_safe_unorm(df_curr, col, penalty_weight):
+    clip_max = df_curr[col].quantile(0.95)
+    clipped_s = df_curr[col].clip(upper=clip_max)
+    
+    c_min, c_max = clipped_s.min(), clipped_s.max()
+    if c_max > c_min:
+        u_norm = (clipped_s - c_min) / (c_max - c_min)
+        return u_norm * penalty_weight 
+    return pd.Series(0.0, index=df_curr.index)
+
+
 def data_analyze(scene_idx, valid_data):
-    # 결과를 저장할 리스트
-    comp_results = []
     all_anno_results = []
-    # 저장 경로 설정
     analysis_save_path = os.path.join(dump_dir, 'summary_analysis')
     os.makedirs(analysis_save_path, exist_ok=True)
-    # 256개의 Annotation 중 샘플로 1개(또는 루프) 분석
-    for anno_idx in range(256): # 시연을 위해 0번만 수행 (필요시 range(256))
+    
+    target_k = 50
+    penalty_list = [0.1, 0.2, 0.3, 0.4, 0.5, 0.7]
+    
+    for anno_idx in tqdm(range(256), desc=f"Scene {scene_idx}", leave=False):
         samples, _, _ = valid_data.analyze_data(scene_idx, anno_idx)
         
+        if len(samples) == 0:
+            continue
+            
         chunk_size = 4
-        batch_stats = []
-        anno_stats = []
+        
         for start_idx, chunk in enumerate(chunk_list(samples, chunk_size)):
             batch_data = unified_collate_fn(chunk)
             batch = to_device(batch_data, device)
             label = batch.pop("label")
             pick_feature = torch.cat([label['coord'], label['normal']], dim=-1)
             
-            # GT 계산
             seal = label['seal_score'].float().to(device)
             wrench = label['wrench_score'].float().to(device)
             coll = label.get('collision', torch.zeros_like(seal)).float().to(device)
-            gt_score = (seal * wrench).detach().cpu().numpy().flatten()
-            coll_np = coll.detach().cpu().numpy().flatten()
-
+            gt_score_raw = (seal * wrench)
+            
             with torch.no_grad():
                 pred_logit = net(batch, pick_feature)
 
-            # EDL 파라미터 분리 및 불확실성 계산
             units = pred_logit.shape[-1] // 4
             gamma, v, alpha, beta = torch.split(pred_logit, units, dim=-1)
             eps = 1e-6
             
-            gamma_np = gamma.detach().cpu().numpy().flatten()
-            ale_np = (beta / (alpha - 1 + eps)).detach().cpu().numpy().flatten()
-            epi_np = (beta / (v * (alpha - 1 + eps) + eps)).detach().cpu().numpy().flatten()
+            gamma_raw = gamma.squeeze(-1)
+            ale_raw = beta / (alpha - 1 + eps)
+            epi_raw = beta / (v * (alpha - 1 + eps) + eps)
             
-            # 한 Chunk 내의 모든 포인트를 수집
-            for i in range(len(gamma_np)):
-                anno_stats.append({
-                    'Pred_Score': gamma_np[i],
-                    'Epistemic': epi_np[i],
-                    'Aleatoric': ale_np[i],
-                    'GT_Score': gt_score[i],
-                    'Collision': coll_np[i]
+            B = gamma_raw.shape[0] 
+            
+            for b in range(B):
+                pred_b = gamma_raw[b].detach().cpu().numpy().flatten()
+                epi_b = epi_raw[b].detach().cpu().numpy().flatten()
+                ale_b = ale_raw[b].detach().cpu().numpy().flatten()
+                tot_b = epi_b + ale_b  
+                gt_b = gt_score_raw[b].detach().cpu().numpy().flatten()
+                coll_b = coll[b].detach().cpu().numpy().flatten()
+                
+                df_obj = pd.DataFrame({
+                    'Pred_Score': pred_b,
+                    'Epistemic': epi_b,
+                    'Aleatoric': ale_b,
+                    'Total': tot_b,      
+                    'GT_Score': gt_b,
+                    'Collision': coll_b
                 })
-        
-        # 2. 한 Annotation이 끝난 시점에 데이터프레임 변환 (통합 분석)
-        df_anno = pd.DataFrame(anno_stats)
-        df_anno['GT_Safe'] = df_anno['GT_Score'] * (1 - df_anno['Collision'])
-        
-        # 정규화 (이 Annotation 내에서 상대적 위치)
-        scaler = MinMaxScaler()
-        df_anno[['Epi_norm', 'Ale_norm']] = scaler.fit_transform(df_anno[['Epistemic', 'Aleatoric']])
-        df_anno['Total_Sum'] = df_anno['Epistemic'] + df_anno['Aleatoric']
-        df_anno['Total_Unc'] = scaler.fit_transform(df_anno[['Total_Sum']])
-        
-        # 보정 점수 계산
-        df_anno['Score_Epi'] = df_anno['Pred_Score'] * (1 - df_anno['Epi_norm'])
-        df_anno['Score_Ale'] = df_anno['Pred_Score'] * (1 - df_anno['Ale_norm'])
-        df_anno['Score_Total'] = df_anno['Pred_Score'] * (1 - df_anno['Total_Unc'])
-        
-        # --- [6가지 케이스 분석] ---
-        target_k = 50
-        q_90 = df_anno['Epistemic'].quantile(0.9)
-        df_hard = df_anno[df_anno['Epistemic'] < q_90]
+                
+                if len(df_obj) < target_k:
+                    continue
+                    
+                df_obj['GT_Safe'] = df_obj['GT_Score'] * (1 - df_obj['Collision'])
+                global_gt_set = set(df_obj.nlargest(target_k, 'GT_Safe').index)
+                
+                df_base = df_obj[df_obj['Pred_Score'] >= 0.05].copy()
+                if len(df_base) < target_k:
+                    df_base = df_obj.copy()
 
-        results = {
-            'Original': get_top_k_precision(df_anno, 'Pred_Score', 'GT_Safe', k=target_k),
-            'Epi-Soft': get_top_k_precision(df_anno, 'Score_Epi', 'GT_Safe', k=target_k),
-            'Ale-Soft': get_top_k_precision(df_anno, 'Score_Ale', 'GT_Safe', k=target_k),
-            'Total-Soft': get_top_k_precision(df_anno, 'Score_Total', 'GT_Safe', k=target_k),
-            'Epi-Hard': get_top_k_precision(df_hard, 'Pred_Score', 'GT_Safe', k=target_k),
-            'Tiered-Epi': get_tiered_top_k_precision(df_anno, 'Pred_Score', 'Score_Epi', 'GT_Safe', 200, 50)
-        }
+                def eval_hybrid(df_input, soft_col, hard_col, order='H->S', penalty_weight=0.3):
+                    df_curr = df_input.copy()
+                    target_score = 'Pred_Score'
+                    
+                    if order == 'H->S':
+                        if hard_col is not None:
+                            thresh = df_curr[hard_col].quantile(0.90)
+                            df_curr = df_curr[df_curr[hard_col] <= thresh]
+                        if len(df_curr) < target_k: return 0.0
+                        
+                        if soft_col is not None:
+                            u_norm = get_safe_unorm(df_curr, soft_col, penalty_weight=penalty_weight)
+                            df_curr['Calib_Score'] = df_curr['Pred_Score'] * (1.0 - u_norm)
+                            target_score = 'Calib_Score'
+                            
+                    elif order == 'S->H':
+                        if soft_col is not None:
+                            u_norm = get_safe_unorm(df_curr, soft_col, penalty_weight=penalty_weight)
+                            df_curr['Calib_Score'] = df_curr['Pred_Score'] * (1.0 - u_norm)
+                            target_score = 'Calib_Score'
+                            
+                        if hard_col is not None:
+                            thresh = df_curr[hard_col].quantile(0.90)
+                            df_curr = df_curr[df_curr[hard_col] <= thresh]
+                        if len(df_curr) < target_k: return 0.0
 
-        for m_name, val in results.items():
-            all_anno_results.append({
-                'Scene': scene_idx, 
-                'Anno': anno_idx, 
-                'Method': m_name, 
-                'Precision': val
-            })
+                    return get_top_k_precision_fixed(df_curr, target_score, global_gt_set, k=target_k)
 
-# --- 2. [Bar Chart 시각화] Scene 전체 결과 종합 ---
+                def eval_soft_soft(df_input, col1, col2, penalty_weight=0.3):
+                    df_curr = df_input.copy()
+                    u_norm1 = get_safe_unorm(df_curr, col1, penalty_weight=penalty_weight)
+                    u_norm2 = get_safe_unorm(df_curr, col2, penalty_weight=penalty_weight)
+                    df_curr['Calib_Score'] = df_curr['Pred_Score'] * (1.0 - u_norm1) * (1.0 - u_norm2)
+                    return get_top_k_precision_fixed(df_curr, 'Calib_Score', global_gt_set, k=target_k)
+                
+                # 원본 및 하드 필터링 (패널티와 무관, 비교용으로 공통으로 들어감)
+                base_results = {
+                    'Original': get_top_k_precision_fixed(df_obj, 'Pred_Score', global_gt_set, k=target_k),
+                    'Hard(Epi)': eval_hybrid(df_base, soft_col=None, hard_col='Epistemic'),
+                    'Hard(Ale)': eval_hybrid(df_base, soft_col=None, hard_col='Aleatoric'),
+                    'Hard(Total)': eval_hybrid(df_base, soft_col=None, hard_col='Total')
+                }
+                
+                # 지정된 Penalty 리스트 순회
+                for p in penalty_list:
+                    p_str = f"p{p}"
+                    
+                    results_p = {
+                        'Soft(Epi)': eval_hybrid(df_base, soft_col='Epistemic', hard_col=None, penalty_weight=p),
+                        'Soft(Ale)': eval_hybrid(df_base, soft_col='Aleatoric', hard_col=None, penalty_weight=p),
+                        'Soft(Total)': eval_hybrid(df_base, soft_col='Total', hard_col=None, penalty_weight=p),
+                        
+                        'H(Epi)->S(Ale)': eval_hybrid(df_base, 'Aleatoric', 'Epistemic', order='H->S', penalty_weight=p),
+                        'H(Ale)->S(Epi)': eval_hybrid(df_base, 'Epistemic', 'Aleatoric', order='H->S', penalty_weight=p),
+                        'H(Tot)->S(Tot)': eval_hybrid(df_base, 'Total', 'Total', order='H->S', penalty_weight=p),
+                        
+                        'S(Ale)->H(Epi)': eval_hybrid(df_base, 'Aleatoric', 'Epistemic', order='S->H', penalty_weight=p),
+                        'S(Epi)->H(Ale)': eval_hybrid(df_base, 'Epistemic', 'Aleatoric', order='S->H', penalty_weight=p),
+                        'S(Tot)->H(Tot)': eval_hybrid(df_base, 'Total', 'Total', order='S->H', penalty_weight=p),
+                        
+                        'S(Ale)+S(Epi)': eval_soft_soft(df_base, 'Aleatoric', 'Epistemic', penalty_weight=p)
+                    }
+                    
+                    # Original과 Hard 결과도 함께 넣어서 기록
+                    results_p.update(base_results)
+
+                    for method_name, val in results_p.items():
+                        all_anno_results.append({
+                            'Scene': scene_idx, 
+                            'Anno': anno_idx, 
+                            'Method': method_name,
+                            'Penalty': p_str,
+                            'Precision': val
+                        })
+
     final_df = pd.DataFrame(all_anno_results)
     
+    # 💡 [수정됨] 패널티별로 Scene 막대그래프를 각각 개별 파일로 저장
     if not final_df.empty:
-        plt.figure(figsize=(15, 8))
-        sns.set_style("whitegrid")
-        
-        # Method별 평균 Precision 계산 (에러바는 Annotation 간 편차)
-        ax = sns.barplot(data=final_df, x='Method', y='Precision', palette='Set2', capsize=.1, errorbar='sd')
-        
-        # 수치 표시
-        for container in ax.containers:
-            ax.bar_label(container, fmt='%.3f', padding=3, fontsize=12, fontweight='bold')
-
-        plt.axhline(0.5, color='red', linestyle='--', alpha=0.5, label='50% Baseline')
-        plt.title(f'Safety-Aware Precision @ {target_k} Comparison\n(Scene {scene_idx} - Aggregated 256 Annotations)', fontsize=18, fontweight='bold')
-        plt.ylabel(f'Mean Precision (GT * (1-Collision))', fontsize=14)
-        plt.ylim(0, 1.1)
-        plt.tight_layout()
-        
-        # 파일 저장
-        filename = f'scene_{scene_idx:03d}_method_comparison.png'
-        plt.savefig(os.path.join(analysis_save_path, filename), dpi=150)
-        plt.close()
-        print(f"✅ Saved Bar Chart: {filename}")
+        for p_val in final_df['Penalty'].unique():
+            df_for_plot = final_df[final_df['Penalty'] == p_val]
+            
+            plt.figure(figsize=(18, 8))
+            ax = sns.barplot(data=df_for_plot, x='Method', y='Precision', palette='Set2', capsize=.1, errorbar='sd')
+            for container in ax.containers: 
+                ax.bar_label(container, fmt='%.3f', padding=3, fontweight='bold', fontsize=9)
+            plt.title(f'Scene {scene_idx} Performance (Penalty={p_val})', fontsize=16)
+            plt.xticks(rotation=45, ha='right', fontsize=10)
+            plt.tight_layout()
+            plt.savefig(os.path.join(analysis_save_path, f'scene_{scene_idx:03d}_summary_{p_val}.png'), dpi=150)
+            plt.close()
 
     return final_df
 
 
 
-
 if __name__ == "__main__":
     scene_list = []
-    valid_data=PT_dataset(dataset_root,split=split,camera='realsense', use_color=False)
+    valid_data = PT_dataset(dataset_root, split=split, camera='realsense', use_color=False)
 
-    if split == 'test':
-        for i in range(100, 190):
-            scene_list.append(i)
-    elif split == 'test_seen':
-        for i in range(100, 130):
-            scene_list.append(i)
-    elif split == 'test_similar':
-        for i in range(130, 160):
-            scene_list.append(i)
-    elif split == 'test_novel':
-        for i in range(160, 190):
-            scene_list.append(i)
-    else:
-        print('invalid split')
-        exit(1)
+    if split == 'test': scene_list = list(range(100, 190))
+    elif split == 'test_seen': scene_list = list(range(100, 130))
+    elif split == 'test_similar': scene_list = list(range(130, 160))
+    elif split == 'test_novel': scene_list = list(range(160, 190))
+    else: exit(1)
 
     final_dfs = []
     for scene_idx in scene_list:
         print(f"Processing scene {scene_idx}...")
-        scene_data = data_analyze(scene_idx,valid_data)
-        scene_ap = scene_data.groupby('Method')['Precision'].mean().reset_index()
-        scene_ap['Scene_ID'] = scene_idx
-        final_dfs.append(scene_ap)
+        scene_data = data_analyze(scene_idx, valid_data)
+        if not scene_data.empty:
+            scene_ap = scene_data.groupby(['Method', 'Penalty'])['Precision'].mean().reset_index()
+            scene_ap['Scene_ID'] = scene_idx
+            final_dfs.append(scene_ap)
 
-    # --- [시각화 2] 전체 Scene에 대한 AP 추이 (Global Scene-wise Trend) ---
-    global_df = pd.concat(final_dfs, ignore_index=True)
-    
-    plt.figure(figsize=(18, 7))
-    sns.lineplot(data=global_df, x='Scene_ID', y='Precision', hue='Method', marker='o')
-    plt.title(f'Global Performance Trend: Average Precision per Scene ({split})', fontsize=16)
-    plt.xlabel('Scene Index')
-    plt.ylabel('Average Precision (Mean of 256 Annos)')
-    plt.grid(True, alpha=0.3)
-    plt.ylim(-0.05, 1.05)
-    
-    global_save_path = os.path.join(dump_dir, 'summary_analysis', 'global_scene_trend.png')
-    plt.savefig(global_save_path, dpi=150)
-    plt.close()
-    
-    print(f"✅ 완료! Global 추이는 {global_save_path}에서 확인하세요.")
+    # 💡 [수정됨] 패널티별로 통합 분석 및 개별 표/이미지 저장
+    if final_dfs:
+        global_df = pd.concat(final_dfs, ignore_index=True)
+        
+        # 각 패널티(p0.1, p0.2 ...)별로 순회하며 따로 저장
+        for p_val in global_df['Penalty'].unique():
+            penalty_df = global_df[global_df['Penalty'] == p_val]
+            
+            # --- 개별 패널티에 대한 AP 추이 선 그래프 ---
+            plt.figure(figsize=(18, 7))
+            sns.lineplot(data=penalty_df, x='Scene_ID', y='Precision', hue='Method', marker='o', palette='Paired')
+            plt.title(f'Global Performance Trend ({split}) - Penalty: {p_val}', fontsize=16)
+            plt.grid(True, alpha=0.3)
+            plt.ylim(-0.05, 1.05)
+            plt.legend(bbox_to_anchor=(1.01, 1), loc='upper left', borderaxespad=0.)
+            plt.tight_layout()
+            global_trend_path = os.path.join(dump_dir, 'summary_analysis', f'global_scene_trend_{p_val}.png')
+            plt.savefig(global_trend_path, dpi=150)
+            plt.close()
+
+            # --- 최종 결과 요약 및 표 시각화 (기존 방식 그대로) ---
+            final_ap_summary = penalty_df.groupby('Method')['Precision'].mean().sort_values(ascending=False).reset_index()
+            final_ap_summary.columns = ['Method', f'mAP (Penalty={p_val})']
+            
+            print("\n" + "="*50)
+            print(f" FINAL HYBRID EVALUATION RESULTS (Penalty: {p_val})")
+            print("="*50)
+            print(final_ap_summary.to_string(index=False))
+            print("="*50)
+
+            fig, ax = plt.subplots(figsize=(9, 7))
+            ax.axis('off')
+            tbl = ax.table(cellText=final_ap_summary.values, colLabels=final_ap_summary.columns, 
+                           cellLoc='center', loc='center', colColours=["#f2f2f2"]*2)
+            tbl.auto_set_font_size(False)
+            tbl.set_fontsize(11)
+            tbl.scale(1.2, 1.8)
+            plt.title(f'Final mAP Summary ({split}, Penalty: {p_val})', fontsize=15, pad=20)
+            table_path = os.path.join(dump_dir, 'summary_analysis', f'final_ap_table_{p_val}.png')
+            plt.savefig(table_path, bbox_inches='tight', dpi=150)
+            plt.close()
+            
+        print(f"✅ 완료! 패널티별로 개별 이미지(표, 그래프)가 {os.path.join(dump_dir, 'summary_analysis')}에 저장되었습니다.")

@@ -42,7 +42,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--split', default='test_novel', help='dataset split [default: test_seen]')
     parser.add_argument('--camera', default='realsense', help='camera to use [default: realsense]')
-    parser.add_argument('--dump_dir', default='mpt_cross_attention_0119', help='where to save')
+    parser.add_argument('--dump_dir', default='mpt_evidence', help='where to save')
     parser.add_argument('--dataset_root', default='/home/kimseungjun/datasets/graspnet_data/suctionnet', help='where dataset is')
     parser.add_argument('--num_workers', type=int, default=10, help='Number of workers used in evaluation [default: 10]')
     cfgs = parser.parse_args()

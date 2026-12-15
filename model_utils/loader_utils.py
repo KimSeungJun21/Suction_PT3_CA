@@ -10,7 +10,7 @@ import torch
 import copy
 from collections.abc import Sequence, Mapping
 import numba
-from memory_profiler import profile
+#from memory_profiler import profile
 
 
 class RandomScale(object):
@@ -519,8 +519,84 @@ def transform_point_cloud(cloud, transform, format='4x4'):
         cloud_transformed = cloud_transformed[:, :3]
     return cloud_transformed
 
-# def get_workspace_mask(cloud, seg, trans=None, organized=True, outlier=0):
+@numba.njit(cache=True)
+def _get_workspace_mask_njit(cloud_flat, seg_flat, trans, outlier):
+    n = cloud_flat.shape[0]
+    mask = np.zeros(n, dtype=np.bool_)
+
+    # 1. Bounding Box 초기화
+    xmin, ymin, zmin = np.inf, np.inf, np.inf
+    xmax, ymax, zmax = -np.inf, -np.inf, -np.inf
+
+    # 2. 변환 행렬 캐싱 (반복문 안에서 연산 최소화)
+    if trans is not None:
+        r00, r01, r02, tx = trans[0,0], trans[0,1], trans[0,2], trans[0,3]
+        r10, r11, r12, ty = trans[1,0], trans[1,1], trans[1,2], trans[1,3]
+        r20, r21, r22, tz = trans[2,0], trans[2,1], trans[2,2], trans[2,3]
+
+    # 3. Foreground의 Bounding Box 계산 (변환과 동시에)
+    has_fg = False
+    for i in range(n):
+        if seg_flat[i] > 0:
+            has_fg = True
+            x, y, z = cloud_flat[i, 0], cloud_flat[i, 1], cloud_flat[i, 2]
+            
+            if trans is not None:
+                px = r00*x + r01*y + r02*z + tx
+                py = r10*x + r11*y + r12*z + ty
+                pz = r20*x + r21*y + r22*z + tz
+            else:
+                px, py, pz = x, y, z
+
+            if px < xmin: xmin = px
+            if px > xmax: xmax = px
+            if py < ymin: ymin = py
+            if py > ymax: ymax = py
+            if pz < zmin: zmin = pz
+            if pz > zmax: zmax = pz
+
+    if not has_fg:
+        return mask
+
+    # Outlier 여유분 추가
+    xmin -= outlier
+    xmax += outlier
+    ymin -= outlier
+    ymax += outlier
+    zmin -= outlier
+    zmax += outlier
+
+    # 4. 전체 포인트 마스킹 (메모리 할당 없이 한 번에 평가)
+    for i in range(n):
+        x, y, z = cloud_flat[i, 0], cloud_flat[i, 1], cloud_flat[i, 2]
+        
+        if trans is not None:
+            px = r00*x + r01*y + r02*z + tx
+            py = r10*x + r11*y + r12*z + ty
+            pz = r20*x + r21*y + r22*z + tz
+        else:
+            px, py, pz = x, y, z
+
+        if (xmin < px < xmax) and (ymin < py < ymax) and (zmin < pz < zmax):
+            mask[i] = True
+
+    return mask
+
+# 기존 코드와 호환성을 유지하기 위한 Wrapper 함수
+def get_workspace_mask(cloud, seg, trans=None, outlier=0.0):
+    h, w, _ = cloud.shape
+    cloud_flat = cloud.reshape(-1, 3)
+    seg_flat = seg.reshape(-1)
+    
+    # Numba 엔진 태우기
+    mask_flat = _get_workspace_mask_njit(cloud_flat, seg_flat, trans, float(outlier))
+    
+    return mask_flat.reshape(h, w)
+
+# #@profile
+# def get_workspace_mask(cloud, seg, trans=None, outlier=0):
 #     """ Keep points in workspace as input.
+#         Workspace here refers to the space with objects.
 
 #         Input:
 #             cloud: [np.ndarray, (H,W,3), np.float32]
@@ -533,17 +609,16 @@ def transform_point_cloud(cloud, transform, format='4x4'):
 #                 whether to keep the cloud in image shape (H,W,3)
 #             outlier: [float]
 #                 if the distance between a point and workspace is greater than outlier, the point will be removed
-                
+
 #         Output:
 #             workspace_mask: [np.ndarray, (H,W)/(H*W,), np.bool]
 #                 mask to indicate whether scene points are in workspace
 #     """
-#     if organized:
-#         h, w, _ = cloud.shape
-#         cloud = cloud.reshape([h * w, 3])
-#         seg = seg.reshape(h * w)
+#     h, w, _ = cloud.shape
+#     cloud = cloud.reshape([h * w, 3])
+#     seg = seg.reshape(h * w)
 #     if trans is not None:
-#         cloud = transform_point_cloud(cloud, trans)
+#         cloud = transform_point_cloud_4x4_njit(cloud, trans)
 #     foreground = cloud[seg > 0]
 #     xmin, ymin, zmin = foreground.min(axis=0)
 #     xmax, ymax, zmax = foreground.max(axis=0)
@@ -551,47 +626,9 @@ def transform_point_cloud(cloud, transform, format='4x4'):
 #     mask_y = ((cloud[:, 1] > ymin - outlier) & (cloud[:, 1] < ymax + outlier))
 #     mask_z = ((cloud[:, 2] > zmin - outlier) & (cloud[:, 2] < zmax + outlier))
 #     workspace_mask = (mask_x & mask_y & mask_z)
-#     if organized:
-#         workspace_mask = workspace_mask.reshape([h, w])
+#     workspace_mask = workspace_mask.reshape([h, w])
 
 #     return workspace_mask
-
-#@profile
-def get_workspace_mask(cloud, seg, trans=None, outlier=0):
-    """ Keep points in workspace as input.
-        Workspace here refers to the space with objects.
-
-        Input:
-            cloud: [np.ndarray, (H,W,3), np.float32]
-                scene point cloud
-            seg: [np.ndarray, (H,W,), np.uint8]
-                segmantation label of scene points
-            trans: [np.ndarray, (4,4), np.float32]
-                transformation matrix for scene points, default: None.
-            organized: [bool]
-                whether to keep the cloud in image shape (H,W,3)
-            outlier: [float]
-                if the distance between a point and workspace is greater than outlier, the point will be removed
-
-        Output:
-            workspace_mask: [np.ndarray, (H,W)/(H*W,), np.bool]
-                mask to indicate whether scene points are in workspace
-    """
-    h, w, _ = cloud.shape
-    cloud = cloud.reshape([h * w, 3])
-    seg = seg.reshape(h * w)
-    if trans is not None:
-        cloud = transform_point_cloud_4x4_njit(cloud, trans)
-    foreground = cloud[seg > 0]
-    xmin, ymin, zmin = foreground.min(axis=0)
-    xmax, ymax, zmax = foreground.max(axis=0)
-    mask_x = ((cloud[:, 0] > xmin - outlier) & (cloud[:, 0] < xmax + outlier))
-    mask_y = ((cloud[:, 1] > ymin - outlier) & (cloud[:, 1] < ymax + outlier))
-    mask_z = ((cloud[:, 2] > zmin - outlier) & (cloud[:, 2] < zmax + outlier))
-    workspace_mask = (mask_x & mask_y & mask_z)
-    workspace_mask = workspace_mask.reshape([h, w])
-
-    return workspace_mask
 
 
 import open3d as o3d
@@ -632,73 +669,143 @@ def visualize_masked_cloud(
 
     o3d.visualization.draw_geometries(geoms, window_name=title)
 
-def get_target_surrounding_mask(cloud, seg, obj_id ,trans=None, outlier=0, debug=False):
-    """ Keep points in workspace as input.
-        Workspace here refers to the space with objects.
+# def get_target_surrounding_mask(cloud, seg, obj_id ,trans=None, outlier=0, debug=False):
+#     """ Keep points in workspace as input.
+#         Workspace here refers to the space with objects.
 
-        Input:
-            cloud: [np.ndarray, (H,W,3), np.float32]
-                scene point cloud
-            seg: [np.ndarray, (H,W,), np.uint8]
-                segmantation label of scene points
-            trans: [np.ndarray, (4,4), np.float32]
-                transformation matrix for scene points, default: None.
-            organized: [bool]
-                whether to keep the cloud in image shape (H,W,3)
-            outlier: [float]
-                if the distance between a point and workspace is greater than outlier, the point will be removed
+#         Input:
+#             cloud: [np.ndarray, (H,W,3), np.float32]
+#                 scene point cloud
+#             seg: [np.ndarray, (H,W,), np.uint8]
+#                 segmantation label of scene points
+#             trans: [np.ndarray, (4,4), np.float32]
+#                 transformation matrix for scene points, default: None.
+#             organized: [bool]
+#                 whether to keep the cloud in image shape (H,W,3)
+#             outlier: [float]
+#                 if the distance between a point and workspace is greater than outlier, the point will be removed
 
-        Output:
-            workspace_mask: [np.ndarray, (H,W)/(H*W,), np.bool]
-                mask to indicate whether scene points are in workspace
-    """
-    h, w, _ = cloud.shape
-    cloud = cloud.reshape([h * w, 3])
-    seg = seg.reshape(h * w)
-    if trans is not None:
-        cloud = transform_point_cloud_4x4_njit(cloud, trans)
-    foreground = cloud[seg == obj_id]
-    center = foreground.mean(axis=0)
-    dist = np.linalg.norm(foreground - center, axis=1)
+#         Output:
+#             workspace_mask: [np.ndarray, (H,W)/(H*W,), np.bool]
+#                 mask to indicate whether scene points are in workspace
+#     """
+#     h, w, _ = cloud.shape
+#     cloud = cloud.reshape([h * w, 3])
+#     seg = seg.reshape(h * w)
+#     if trans is not None:
+#         cloud = transform_point_cloud_4x4_njit(cloud, trans)
+#     foreground = cloud[seg == obj_id]
+#     center = foreground.mean(axis=0)
+#     dist = np.linalg.norm(foreground - center, axis=1)
 
-    r = np.percentile(dist, 97)  # 상위 5% 제거
-    foreground_filtered = foreground[dist < r]
-    if foreground_filtered.shape[0] > 0:
-            foreground = foreground_filtered
-    else:
-        # 필터링했더니 다 사라지면, 그냥 원본(foreground)을 씀
-        pass
+#     r = np.percentile(dist, 97)  # 상위 5% 제거
+#     foreground_filtered = foreground[dist < r]
+#     if foreground_filtered.shape[0] > 0:
+#             foreground = foreground_filtered
+#     else:
+#         # 필터링했더니 다 사라지면, 그냥 원본(foreground)을 씀
+#         pass
 
-    xmin, ymin, zmin = foreground.min(axis=0)
-    xmax, ymax, zmax = foreground.max(axis=0)
-    mask_x = ((cloud[:, 0] > xmin - outlier) & (cloud[:, 0] < xmax + outlier))
-    mask_y = ((cloud[:, 1] > ymin - outlier) & (cloud[:, 1] < ymax + outlier))
-    mask_z = ((cloud[:, 2] > zmin - outlier) & (cloud[:, 2] < zmax + outlier))
-    #mask_z = cloud[:, 2]
-    workspace_mask = (mask_x & mask_y & mask_z)
-    #workspace_mask = (mask_x & mask_y)
+#     xmin, ymin, zmin = foreground.min(axis=0)
+#     xmax, ymax, zmax = foreground.max(axis=0)
+#     mask_x = ((cloud[:, 0] > xmin - outlier) & (cloud[:, 0] < xmax + outlier))
+#     mask_y = ((cloud[:, 1] > ymin - outlier) & (cloud[:, 1] < ymax + outlier))
+#     mask_z = ((cloud[:, 2] > zmin - outlier) & (cloud[:, 2] < zmax + outlier))
+#     #mask_z = cloud[:, 2]
+#     workspace_mask = (mask_x & mask_y & mask_z)
+#     #workspace_mask = (mask_x & mask_y)
 
-    workspace_mask = workspace_mask.reshape([h, w])
+#     workspace_mask = workspace_mask.reshape([h, w])
 
-    if debug:
-        foreground_mask = (seg == obj_id)
-        visualize_masked_cloud(
-            cloud,
-            foreground_mask,
-            color=[1.0, 0.0, 0.0],
-            title="Target Foreground",
-            base_cloud=cloud
-        )
-        # visualize_masked_cloud(cloud, workspace_mask,
-        #                     title="Final Surrounding Mask",
-        #                     base_cloud=cloud)
-    return workspace_mask
+#     if debug:
+#         foreground_mask = (seg == obj_id)
+#         visualize_masked_cloud(
+#             cloud,
+#             foreground_mask,
+#             color=[1.0, 0.0, 0.0],
+#             title="Target Foreground",
+#             base_cloud=cloud
+#         )
+#         # visualize_masked_cloud(cloud, workspace_mask,
+#         #                     title="Final Surrounding Mask",
+#         #                     base_cloud=cloud)
+#     return workspace_mask
+
+# @numba.njit(cache=True)
+# def transform_point_cloud_4x4_njit(cloud, transform):
+#     mat_3x4 = transform[:3, :]
+#     mat_3x4_T_contig = np.ascontiguousarray(mat_3x4.T)
+#     ones = np.ones((cloud.shape[0], 1), dtype=cloud.dtype)
+#     cloud_homogeneous = np.concatenate((cloud, ones), axis=1)
+#     cloud_transformed = np.dot(cloud_homogeneous, mat_3x4_T_contig)
+#     return cloud_transformed
 
 @numba.njit(cache=True)
-def transform_point_cloud_4x4_njit(cloud, transform):
-    mat_3x4 = transform[:3, :]
-    mat_3x4_T_contig = np.ascontiguousarray(mat_3x4.T)
-    ones = np.ones((cloud.shape[0], 1), dtype=cloud.dtype)
-    cloud_homogeneous = np.concatenate((cloud, ones), axis=1)
-    cloud_transformed = np.dot(cloud_homogeneous, mat_3x4_T_contig)
-    return cloud_transformed
+def _apply_surrounding_bbox_mask_njit(cloud_flat, trans, bounds):
+    n = cloud_flat.shape[0]
+    mask = np.zeros(n, dtype=np.bool_)
+    xmin, xmax, ymin, ymax, zmin, zmax = bounds
+    
+    if trans is not None:
+        r00, r01, r02, tx = trans[0,0], trans[0,1], trans[0,2], trans[0,3]
+        r10, r11, r12, ty = trans[1,0], trans[1,1], trans[1,2], trans[1,3]
+        r20, r21, r22, tz = trans[2,0], trans[2,1], trans[2,2], trans[2,3]
+
+    for i in range(n):
+        x, y, z = cloud_flat[i, 0], cloud_flat[i, 1], cloud_flat[i, 2]
+        
+        if trans is not None:
+            px = r00*x + r01*y + r02*z + tx
+            py = r10*x + r11*y + r12*z + ty
+            pz = r20*x + r21*y + r22*z + tz
+        else:
+            px, py, pz = x, y, z
+
+        if (px > xmin) and (px < xmax) and (py > ymin) and (py < ymax) and (pz > zmin) and (pz < zmax):
+            mask[i] = True
+            
+    return mask
+
+def get_target_surrounding_mask(cloud, seg, obj_id, trans=None, outlier=0.0, debug=False):
+    h, w, _ = cloud.shape
+    cloud_flat = cloud.reshape(-1, 3)
+    seg_flat = seg.reshape(-1)
+    
+    # 1. 대상 객체(Foreground)만 먼저 추출
+    fg_mask = (seg_flat == obj_id)
+    fg_points = cloud_flat[fg_mask]
+    
+    if len(fg_points) == 0:
+        return np.zeros((h, w), dtype=bool)
+        
+    # 2. Foreground 포인트에만 Trans 적용
+    if trans is not None:
+        fg_points = (fg_points @ trans[:3, :3].T) + trans[:3, 3]
+        
+    # 3. Outlier 필터링 최적화 (버그 수정됨 ✅)
+    center = fg_points.mean(axis=0)
+    dist = np.linalg.norm(fg_points - center, axis=1)
+    
+    if len(dist) > 1000:
+        # np.random.choice 대신 전체 길이에서 대략 1000개가 되도록 등간격 추출
+        step = len(dist) // 1000
+        sample_dist = dist[::step] 
+        r = np.percentile(sample_dist, 97)
+    else:
+        r = np.percentile(dist, 97)
+
+    fg_filtered = fg_points[dist < r]
+    if len(fg_filtered) == 0:
+        fg_filtered = fg_points
+
+    # 4. Bounding Box 계산 및 Numba 함수 호출
+    xmin, ymin, zmin = fg_filtered.min(axis=0) - outlier
+    xmax, ymax, zmax = fg_filtered.max(axis=0) + outlier
+    bounds = np.array([xmin, xmax, ymin, ymax, zmin, zmax], dtype=np.float32)
+
+    # 5. 메모리 할당 없는 C언어급 마스킹 연산 (_apply_surrounding_bbox_mask_njit는 그대로 사용)
+    mask_flat = _apply_surrounding_bbox_mask_njit(cloud_flat, trans, bounds)
+    
+    workspace_mask = mask_flat.reshape(h, w)
+
+    return workspace_mask

@@ -1,7 +1,7 @@
 
 import os,sys
 os.environ.pop("BOOST_ROOT", None)
-sys.path.insert(0, "/home/kimseungjun/task/PointTransformer/Pointcept")
+sys.path.insert(0, "/home/seungjun/seungjun_ws/Pointcept")
 
 from functools import partial
 from addict import Dict
@@ -28,7 +28,7 @@ from pointcept.utils.logger import get_root_logger
 
 import logging, os
 
-log = get_root_logger(log_file="tools/train.log", log_level=logging.DEBUG, file_mode="a")  # "w"면 매번 새로
+log = get_root_logger(log_file="train.log", log_level=logging.DEBUG, file_mode="a")  # "w"면 매번 새로
 
 
 import open3d as o3d

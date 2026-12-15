@@ -1,8 +1,21 @@
-wandb/
-*.wandb
+# Model checkpoints
+/runs_PT/
 runs/
 checkpoints/
-*.pth
 *.pt
+*.pth
+*.pth.tar
 *.ckpt
+*.safetensors
 
+# Generated experiment outputs and logs
+wandb/
+*.wandb
+/experiment/
+/results/
+*.log
+/scalene-profile.json
+
+# Python bytecode
+__pycache__/
+*.py[cod]
